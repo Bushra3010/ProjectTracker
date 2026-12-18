@@ -57,7 +57,8 @@ nav a .badge { margin-left: auto; }
 .savestate::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #7bd88f; box-shadow: 0 0 0 3px rgba(123,216,143,.18); }
 .savestate.err { color: #ffa8a8; } .savestate.err::before { background: #ff6b6b; box-shadow: 0 0 0 3px rgba(255,107,107,.2); }
 .side-row { display: flex; gap: 6px; }
-.side-btn { flex: 1; background: transparent; border: 1px solid #3a3d36; color: #c9ccc1; text-align: left; font-size: 12.5px; padding: 7px 10px; border-radius: 9px; }
+.side-row #excelBtn, .side-row #importXl { padding-left: 8px; padding-right: 8px; text-align: center; }
+.side-btn { flex: 1; min-width: 0; white-space: nowrap; background: transparent; border: 1px solid #3a3d36; color: #c9ccc1; text-align: left; font-size: 12.5px; padding: 7px 10px; border-radius: 9px; }
 .side-btn:hover { background: #2c2f29; border-color: #4a4e44; color: #fff; }
 .side-btn.icon { flex: 0 0 auto; text-align: center; padding: 7px 9px; }
 main { flex: 1; padding: 28px 34px 70px; min-width: 0; }
@@ -557,3 +558,15 @@ button.linkish { background: none; border: 0; padding: 4px 2px; color: var(--acc
 .credTable tr[hidden] { display: none !important; }
 @media (max-width: 760px) { #credSearch { width: 100%; } .search:has(#credSearch) { flex: 1 1 100%; } }
 .ac-trap { position: absolute !important; width: 1px !important; height: 1px !important; opacity: 0 !important; pointer-events: none; overflow: hidden; left: -9999px; }
+
+/* Excel import preview + offline screen */
+.imp-list{max-height:52vh;overflow:auto;margin-top:6px}
+.imp-list h3{font-size:13px;margin:14px 0 6px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+.imp-grp{margin-bottom:8px}
+.imp-grp ul,.imp-warn{margin:4px 0 0;padding-left:18px;font-size:13px;line-height:1.5}
+.imp-grp li{margin-bottom:4px}
+.imp-warn{color:var(--muted)}
+.page.offline{max-width:640px}
+.offline-steps{margin:12px 0 0;padding-left:20px;line-height:1.6}
+.offline-login{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.offline-login > b{display:block;margin-bottom:4px}

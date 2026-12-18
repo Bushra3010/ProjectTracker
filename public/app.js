@@ -210,7 +210,7 @@ async function flush() {
   }
   saving = false;
   if (failed && dirty.size) { setSaveState('Not saved — retrying…', true); saveTimer = setTimeout(flush, 5000); }
-  else if (!failed) setSaveState('Saved ' + new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }));
+  else if (!failed) { setSaveState('Saved ' + new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })); keepOfflineCopy(); }
 }
 
 // Someone else saved this item since we loaded it: show their version, ask to redo.
@@ -234,6 +234,7 @@ async function removeItem(kind, obj) {
   if (!versionOf.has(obj)) return;
   const { error } = await sb.from('items').delete().eq('id', obj.id);
   if (error) { toast('Delete failed: ' + error.message, true); await reloadItem(obj, kind); }
+  keepOfflineCopy();
 }
 
 async function loadAll() {
@@ -259,7 +260,7 @@ function applyRemote(payload) {
   const row = payload.new && payload.new.id ? payload.new : null;
   if (payload.eventType === 'DELETE') {
     const id = payload.old && payload.old.id;
-    KINDS.forEach((k) => (db[k] = db[k].filter((x) => x.id !== id)));
+    KINDS.forEach((k) => (db[k] = db[k].filter((x) => x.id !== id))); keepOfflineCopy();
     if (ui.openId === id) ui.openId = null;
     return renderSoon();
   }
@@ -270,6 +271,7 @@ function applyRemote(payload) {
     if ((versionOf.get(local) || 0) >= row.version || dirty.has(local)) return; // ours, or we have unsaved edits (conflict check handles it)
     list[i] = track(row.kind, row.data, row.version);
   } else list.push(track(row.kind, row.data, row.version));
+  keepOfflineCopy();
   renderSoon();
 }
 
@@ -337,40 +339,327 @@ function buildWorkbook(sheets) { // sheets: [{ name, cols, rows }]
   return zipStore([{ name: '[Content_Types].xml', text: ct }, { name: '_rels/.rels', text: rels }, { name: 'xl/workbook.xml', text: wb }, { name: 'xl/_rels/workbook.xml.rels', text: wbRels }, { name: 'xl/styles.xml', text: styles },
     ...sheets.map((sh, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, text: sheetXml(sh.cols, sh.rows) }))]);
 }
-function trackerSheets() {
-  const paidOf = (r) => (r.payments || []).reduce((n, p) => n + (+p.amount || 0), 0);
-  const byMonth = (a, b) => (b.month || '').localeCompare(a.month || '') || (a.name || '').localeCompare(b.name || '');
-  const recs = [...db.records].sort(byMonth), projects = recs.filter(isProject);
-  const apps = [...db.apps].sort((a, b) => (a.client || '').localeCompare(b.client || '') || (a.app || '').localeCompare(b.app || ''));
-  const yes = (b) => (b ? 'Yes' : 'No');
+// ---------- Excel: one sheet list used for both Download Excel and Import Excel ----------
+// Every editable sheet ends with a "Row ID" column, so an edited file can be matched back to the
+// tracker. Rows without a Row ID are new. Rows deleted in Excel are never deleted here.
+const ROW_ID = 'Row ID (leave as is)';
+const pad2 = (n) => String(n).padStart(2, '0');
+const monthNo = (w) => MONTHS.findIndex((x) => x.toLowerCase() === String(w).slice(0, 3).toLowerCase());
+const XL = { // Excel cell → tracker value. Throws with a short reason when the cell can't be read.
+  text: (v) => { if (v == null || v === '') return null; const t = String(v).trim(); return t || null; },
+  money: (v) => { if (v == null || v === '') return null; const n = typeof v === 'number' ? v : +String(v).replace(/[₹,\s]|rs\.?|inr/gi, ''); if (!Number.isFinite(n)) throw new Error('should be a number'); return Math.round(n * 100) / 100; },
+  date: (v) => {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return new Date(Date.UTC(1899, 11, 30) + Math.round(v) * 86400000).toISOString().slice(0, 10);
+    const t = String(v).trim(); let m;
+    if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(t))) return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
+    if ((m = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/.exec(t))) return `${m[3]}-${pad2(m[2])}-${pad2(m[1])}`; // day/month/year
+    if ((m = /^(\d{1,2})[\s-]+([A-Za-z]+)[\s,-]+(\d{4})$/.exec(t)) && monthNo(m[2]) >= 0) return `${m[3]}-${pad2(monthNo(m[2]) + 1)}-${pad2(m[1])}`;
+    throw new Error('should be a date like 19 Dec 2026');
+  },
+  month: (v) => {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return XL.date(v).slice(0, 7);
+    const t = String(v).trim(); let m;
+    if ((m = /^(\d{4})-(\d{1,2})/.exec(t))) return `${m[1]}-${pad2(m[2])}`;
+    if ((m = /^([A-Za-z]+)[\s'-]+(\d{2}|\d{4})$/.exec(t)) && monthNo(m[1]) >= 0) return `${m[2].length === 2 ? '20' + m[2] : m[2]}-${pad2(monthNo(m[1]) + 1)}`;
+    throw new Error('should be a month like Dec 2026');
+  },
+  yes: (v) => { if (v === true || v === false) return v; const t = String(v ?? '').trim().toLowerCase(); if (['yes', 'y', 'true', '1', 'done', '✓'].includes(t)) return true; if (['no', 'n', 'false', '0', ''].includes(t)) return false; throw new Error('should be Yes or No'); },
+};
+const oneOf = (list) => (v) => { if (v == null || v === '') return null; const f = list.find((x) => x.toLowerCase() === String(v).trim().toLowerCase()); if (!f) throw new Error(`should be one of: ${list.join(', ')}`); return f; };
+// c(header, field, parse, width, extra): parse picks both how it's read back and how it's written
+const xc = (h, field, p = 'text', w = 16, extra = {}) => ({ h, field, p: typeof p === 'function' ? p : XL[p], t: p === 'money' ? 'money' : p === 'date' ? 'date' : 'text', w, ...extra });
+const ro = (h, get, t = 'text', w = 12) => ({ h, get, t, w, ro: true });
+const yesCol = (h, field, w = 8) => xc(h, field, 'yes', w, { get: (o) => (o[field] ? 'Yes' : 'No') });
+const lc = (v) => String(v ?? '').trim().toLowerCase();
+
+function excelSheets(d) {
+  const recs = [...d.records].sort((a, b) => (b.month || '').localeCompare(a.month || '') || (a.name || '').localeCompare(b.name || ''));
+  const projects = recs.filter(isProject);
+  const apps = [...d.apps].sort((a, b) => (a.client || '').localeCompare(b.client || '') || (a.app || '').localeCompare(b.app || ''));
+  const findRec = (name) => d.records.find((r) => lc(r.name) === lc(name));
+  const findApp = (name, client) => d.apps.find((a) => lc(a.app) === lc(name) && (!client || lc(a.client) === lc(client))) || d.apps.find((a) => lc(a.app) === lc(name));
+  const lastNote = (r) => (r.notes || []).slice(-1)[0]?.text ?? null;
+  const idCol = { h: ROW_ID, get: (o) => o.id, w: 14, id: true };
   return [
-    { name: 'Leads', cols: [{ h: 'Month', w: 11 }, { h: 'Lead', w: 30 }, { h: 'Stage', w: 13 }, { h: 'Phone', w: 15 }, { h: 'Email', w: 28 }, { h: 'Requirement', w: 30 }, { h: 'Source', w: 16 }, { h: 'Deal', t: 'money', w: 12 }, { h: 'Next step', w: 30 }, { h: 'Follow-up', t: 'date', w: 13 }, { h: 'Last note', w: 40 }],
-      rows: recs.map((r) => [monthLabel(r.month), r.name, r.stage, r.phone, r.email, r.requirement, r.source, r.dealAmount, r.nextStep, r.followUp, (r.notes || []).slice(-1)[0]?.text]) },
-    { name: 'Projects', cols: [{ h: 'Month', w: 11 }, { h: 'Project', w: 30 }, { h: 'Progress', w: 14 }, { h: 'Deal', t: 'money', w: 12 }, { h: 'Collected', t: 'money', w: 12 }, { h: 'Outstanding', t: 'money', w: 12 }, { h: 'Phone', w: 15 }, { h: 'Email', w: 28 }],
-      rows: projects.map((r) => [monthLabel(r.month), r.name, r.progress, r.dealAmount, paidOf(r), Math.max(0, (+r.dealAmount || 0) - paidOf(r)), r.phone, r.email]) },
-    { name: 'Project payments', cols: [{ h: 'Project', w: 30 }, { h: 'Date', t: 'date', w: 13 }, { h: 'Amount', t: 'money', w: 12 }, { h: 'Note', w: 40 }],
-      rows: projects.flatMap((r) => (r.payments || []).map((p) => [r.name, p.date, p.amount, p.note])) },
-    { name: 'Play Store apps', cols: [{ h: 'Client', w: 24 }, { h: 'App', w: 28 }, { h: 'Status', w: 12 }, { h: 'Live date', t: 'date', w: 13 }, { h: 'Publish fee', t: 'money', w: 12 }, { h: 'Weekly fee', t: 'money', w: 12 }, { h: 'Weekly from', t: 'date', w: 13 }, { h: 'Weekly stopped', t: 'date', w: 14 }, { h: 'Transfer fee', t: 'money', w: 12 }, { h: 'Transferred on', t: 'date', w: 14 }, { h: 'Received', t: 'money', w: 12 }, { h: 'To collect', t: 'money', w: 12 }, { h: 'Notes', w: 30 }],
-      rows: apps.map((a) => [a.client, a.app, a.status, a.liveDate, a.publishFee, a.weeklyFee, a.weeklyStart, a.weeklyEnd, a.transferFee, a.transferDate, appPaid(a), appDue(a).total, a.notes]) },
-    { name: 'App payments', cols: [{ h: 'Client', w: 24 }, { h: 'App', w: 28 }, { h: 'Date', t: 'date', w: 13 }, { h: 'Type', w: 11 }, { h: 'Amount', t: 'money', w: 12 }, { h: 'Note', w: 30 }],
-      rows: apps.flatMap((a) => (a.payments || []).map((p) => [a.client, a.app, p.date, p.type, p.amount, p.note])).sort((x, y) => (y[2] || '').localeCompare(x[2] || '')) },
-    { name: 'Retainers', cols: [{ h: 'Client', w: 28 }, { h: 'Service', w: 32 }, { h: 'Per month', t: 'money', w: 12 }, { h: 'Active', w: 8 }],
-      rows: db.retainers.map((r) => [r.client, r.service, r.amount, yes(r.active)]) },
-    { name: 'Marketing', cols: [{ h: 'Platform', w: 22 }, { h: 'Status', w: 14 }, { h: 'Response', w: 16 }, { h: 'Notes', w: 40 }],
-      rows: db.marketing.map((r) => [r.platform, r.status, r.response, r.notes]) },
-    { name: 'Expenses', cols: [{ h: 'Date', t: 'date', w: 13 }, { h: 'Item', w: 30 }, { h: 'Category', w: 16 }, { h: 'Amount', t: 'money', w: 12 }, { h: 'Notes', w: 34 }],
-      rows: [...db.expenses].sort((a, b) => (b.date || '').localeCompare(a.date || '')).map((r) => [r.date, r.item, r.category, r.amount, r.notes]) },
-    { name: 'To-do', cols: [{ h: 'Task', w: 40 }, { h: 'Budget', t: 'money', w: 12 }, { h: 'Due', t: 'date', w: 13 }, { h: 'Done', w: 8 }],
-      rows: db.todos.map((r) => [r.text, r.amount, r.due, yes(r.done)]) },
-    { name: 'Credentials', cols: [{ h: 'Client', w: 28 }, { h: 'Service', w: 28 }, { h: 'ID', w: 30 }, { h: 'Password saved in tracker', w: 24 }],
-      rows: allCreds().sort((a, b) => (a.rid ? 1 : 0) - (b.rid ? 1 : 0) || a.owner.localeCompare(b.owner)).map((c) => [c.owner, c.label, c.login, yes(c.enc)]) },
+    { name: 'Leads', kind: 'records', key: ['name', 'month'],
+      rows: () => recs.map((r) => ({ o: r, p: r })),
+      cols: [xc('Month', 'month', 'month', 11, { get: (r) => (r.month ? monthLabel(r.month) : null) }), xc('Lead', 'name', 'text', 30, { need: true }), xc('Stage', 'stage', oneOf(STAGES), 13),
+        xc('Progress (projects)', 'progress', oneOf(PROGRESS), 17, { keepEmpty: true }), xc('Phone', 'phone', 'text', 15), xc('Email', 'email', 'text', 28), xc('Requirement', 'requirement', 'text', 30),
+        xc('Source', 'source', 'text', 16), xc('Deal', 'dealAmount', 'money', 12), xc('Next step', 'nextStep', 'text', 30), xc('Follow-up', 'followUp', 'date', 13),
+        xc('Latest note', 'note', 'text', 40, { get: lastNote, noClear: true }), idCol],
+      create: () => ({ id: uid(), name: null, phone: null, email: null, requirement: null, source: 'Manual', month: thisMonth(), date: today(), stage: 'New', nextStep: null, followUp: null,
+        progress: null, dealAmount: null, payments: [], notes: [], credentials: [], history: [], createdAt: nowIso(), updatedAt: nowIso() }) },
+    { name: 'Projects', ro: true, rows: () => projects.map((r) => ({ o: r })),
+      cols: [ro('Month', (r) => monthLabel(r.month), 'text', 11), ro('Project', (r) => r.name, 'text', 30), ro('Progress', (r) => r.progress, 'text', 14), ro('Deal', (r) => r.dealAmount, 'money'),
+        ro('Collected', paid, 'money'), ro('Outstanding', (r) => Math.max(0, (+r.dealAmount || 0) - paid(r)), 'money'), ro('Phone', (r) => r.phone, 'text', 15), ro('Email', (r) => r.email, 'text', 28)] },
+    { name: 'Project payments', kind: 'records', key: ['date', 'amount', 'note'], list: 'payments',
+      rows: () => projects.flatMap((r) => (r.payments || []).map((pay) => ({ o: pay, p: r }))),
+      parent: (v) => (v.parentId && d.records.find((r) => r.id === v.parentId)) || findRec(v.parentName), parentWord: 'project',
+      cols: [{ ...xc('Project', null, 'text', 30), get: (o, r) => r.name, parentName: true }, xc('Date', 'date', 'date', 13), xc('Amount', 'amount', 'money', 12, { need: true }), xc('Note', 'note', 'text', 40),
+        idCol, { h: 'Project ID (leave as is)', get: (o, r) => r.id, w: 14, parentId: true }] },
+    { name: 'Play Store apps', kind: 'apps', key: ['client', 'app'],
+      rows: () => apps.map((a) => ({ o: a, p: a })),
+      cols: [xc('Client', 'client', 'text', 24), xc('App', 'app', 'text', 28, { need: true }), xc('Status', 'status', oneOf(APP_STATUS), 12), xc('Live date', 'liveDate', 'date', 13),
+        xc('Publish fee', 'publishFee', 'money', 12), xc('Weekly fee', 'weeklyFee', 'money', 12), xc('Weekly from', 'weeklyStart', 'date', 13), xc('Weekly stopped', 'weeklyEnd', 'date', 14),
+        xc('Transfer fee', 'transferFee', 'money', 12), xc('Transferred on', 'transferDate', 'date', 14), ro('Received', (a) => appPaid(a), 'money'), ro('To collect', (a) => appDue(a).total, 'money'),
+        xc('Notes', 'notes', 'text', 30), idCol],
+      create: () => ({ id: uid(), app: null, client: null, status: 'Building', liveDate: null, publishFee: null, weeklyFee: null, weeklyStart: null, weeklyEnd: null, transferFee: null, transferDate: null, notes: null, payments: [], history: [] }) },
+    { name: 'App payments', kind: 'apps', key: ['date', 'type', 'amount'], list: 'payments',
+      rows: () => apps.flatMap((a) => (a.payments || []).map((pay) => ({ o: pay, p: a }))).sort((x, y) => (y.o.date || '').localeCompare(x.o.date || '')),
+      parent: (v) => (v.parentId && d.apps.find((a) => a.id === v.parentId)) || findApp(v.parentName, v.parentClient), parentWord: 'app',
+      cols: [{ ...xc('Client', null, 'text', 24), get: (o, a) => a.client, parentClient: true }, { ...xc('App', null, 'text', 28), get: (o, a) => a.app, parentName: true },
+        xc('Date', 'date', 'date', 13), xc('Type', 'type', oneOf(PAY_TYPES), 11), xc('Amount', 'amount', 'money', 12, { need: true }), xc('Note', 'note', 'text', 30),
+        idCol, { h: 'App ID (leave as is)', get: (o, a) => a.id, w: 14, parentId: true }] },
+    { name: 'Retainers', kind: 'retainers', key: ['client', 'service'], rows: () => d.retainers.map((o) => ({ o, p: o })),
+      cols: [xc('Client', 'client', 'text', 28, { need: true }), xc('Service', 'service', 'text', 32), xc('Per month', 'amount', 'money', 12), yesCol('Active', 'active'), idCol],
+      create: () => ({ id: uid(), client: null, service: null, amount: null, active: true }) },
+    { name: 'Marketing', kind: 'marketing', key: ['platform'], rows: () => d.marketing.map((o) => ({ o, p: o })),
+      cols: [xc('Platform', 'platform', 'text', 22, { need: true }), xc('Status', 'status', 'text', 14), xc('Response', 'response', 'text', 16), xc('Notes', 'notes', 'text', 40), idCol],
+      create: () => ({ id: uid(), platform: null, status: null, response: null, notes: null }) },
+    { name: 'Expenses', kind: 'expenses', key: ['date', 'item', 'amount'], rows: () => [...d.expenses].sort((a, b) => (b.date || '').localeCompare(a.date || '')).map((o) => ({ o, p: o })),
+      cols: [xc('Date', 'date', 'date', 13), xc('Item', 'item', 'text', 30, { need: true }), xc('Category', 'category', 'text', 16), xc('Amount', 'amount', 'money', 12), xc('Notes', 'notes', 'text', 34), idCol],
+      create: () => ({ id: uid(), date: today(), item: null, category: null, amount: null, notes: null }) },
+    { name: 'To-do', kind: 'todos', key: ['text'], rows: () => d.todos.map((o) => ({ o, p: o })),
+      cols: [xc('Task', 'text', 'text', 40, { need: true }), xc('Budget', 'amount', 'money', 12), xc('Due', 'due', 'date', 13), yesCol('Done', 'done'), idCol],
+      create: () => ({ id: uid(), text: null, amount: null, due: null, done: false }) },
+    { name: 'Credentials', kind: 'accounts', key: ['label', 'login'], list: 'credentials', creds: true,
+      rows: () => [...d.accounts.map((c) => ({ o: c, p: c, owner: 'Foundly (company)' })),
+        ...recs.flatMap((r) => (r.credentials || []).map((c) => ({ o: c, p: r, owner: r.name })))],
+      parent: (v) => (!v.parentName || /^foundly( \(company\))?$/i.test(v.parentName.trim()) ? 'company' : findRec(v.parentName)), parentWord: 'client',
+      cols: [{ ...xc('Client', null, 'text', 28), get: (o, p, x) => x.owner, parentName: true }, xc('Service', 'label', 'text', 28, { need: true }), xc('Login ID', 'login', 'text', 30),
+        ro('Password saved in tracker', (o) => (o.enc || o.hasPw ? 'Yes' : 'No'), 'text', 24), idCol],
+      create: () => ({ id: uid(), label: null, login: null, vaultItem: '', status: 'Move to vault', priority: 'normal', note: null }) },
   ];
 }
+function readMeSheet(d, copyFrom) {
+  const lines = [
+    [`Downloaded from Foundly Tracker on ${when(nowIso())}${me ? ' by ' + firstName() : ''}.`],
+    copyFrom ? [`The tracker could not be reached, so this is the last copy saved on this device (${when(copyFrom)}).`] : [''],
+    [''], ['If the tracker stops working'],
+    ['1. Keep working in this file: change any cell, or add new rows at the bottom of a sheet.'],
+    [`2. Leave the "${ROW_ID}" column as it is. For new rows, leave it empty.`],
+    ['3. When the tracker works again: sidebar → Import Excel → choose this file → check the list of changes → Update tracker.'],
+    [''], ['Good to know'],
+    ['• Rows you delete here are NOT deleted in the tracker. Delete them in the tracker itself.'],
+    ['• "Projects" is a summary of won leads. Change deal, stage and progress in the "Leads" sheet.'],
+    ['• Typing in "Latest note" adds it as a new note on that lead.'],
+    ['• For a new project or app payment, type the project or app name exactly as in the tracker.'],
+    ['• Passwords are never in this file. Add them on the tracker\'s Credentials page.'],
+    [''], ['Allowed values'],
+    [`Stage: ${STAGES.join(', ')}`], [`Progress: ${PROGRESS.join(', ')}`], [`App status: ${APP_STATUS.join(', ')}`], [`App payment type: ${PAY_TYPES.join(', ')}`],
+  ];
+  return { name: 'Read me', cols: [{ h: 'How to use this file', w: 110 }], rows: lines };
+}
+function trackerSheets(d = db, copyFrom = null) {
+  return [...excelSheets(d).map((sh) => ({ name: sh.name, cols: sh.cols, rows: sh.rows().map((x) => sh.cols.map((c) => (c.get ? c.get(x.o, x.p, x) : x.o[c.field]))) })), readMeSheet(d, copyFrom)];
+}
+
+// A copy of the data kept on this device (passwords left out), so Excel can still be downloaded
+// when the database can't be reached. Removed when you sign out.
+const OFFLINE_KEY = 'tracker-offline-copy';
+let offlineTimer = null;
+const noPw = ({ enc, ...c }) => ({ ...c, hasPw: !!(enc || c.hasPw) });
+function keepOfflineCopy() {
+  clearTimeout(offlineTimer);
+  offlineTimer = setTimeout(() => {
+    if (!db) return;
+    const copy = Object.fromEntries(KINDS.map((k) => [k, db[k].map((o) => (k === 'accounts' ? noPw(o) : k === 'records' && o.credentials?.length ? { ...o, credentials: o.credentials.map(noPw) } : o))]));
+    try { localStorage.setItem(OFFLINE_KEY, JSON.stringify({ savedAt: nowIso(), by: me, db: copy })); } catch (e) {}
+  }, 1500);
+}
+const offlineCopy = () => { try { const c = JSON.parse(localStorage.getItem(OFFLINE_KEY)); return c && c.db ? c : null; } catch (e) { return null; } };
+const dropOfflineCopy = () => { clearTimeout(offlineTimer); try { localStorage.removeItem(OFFLINE_KEY); } catch (e) {} };
+
 function downloadExcel() {
+  let data = db, from = null;
+  if (!data) {
+    const copy = offlineCopy();
+    if (!copy) return toast('No copy of the tracker is saved on this device yet.', true);
+    data = Object.fromEntries(KINDS.map((k) => [k, copy.db[k] || []])); from = copy.savedAt;
+  }
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(buildWorkbook(trackerSheets())); a.download = `foundly-tracker-${today()}.xlsx`; a.click();
+  a.href = URL.createObjectURL(buildWorkbook(trackerSheets(data, from))); const day = from ? new Date(from) : new Date();
+  a.download = `foundly-tracker-${day.getFullYear()}-${pad2(day.getMonth() + 1)}-${pad2(day.getDate())}.xlsx`; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   toast('Excel file downloaded — passwords are not included');
+}
+
+// ---------- reading an .xlsx back (unzip + XML, no library) ----------
+async function readXlsx(file) {
+  const buf = await file.arrayBuffer(), b = new Uint8Array(buf), v = new DataView(buf), dec = new TextDecoder();
+  let e = b.length - 22; while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('This is not an Excel (.xlsx) file.');
+  const files = new Map();
+  for (let i = 0, p = v.getUint32(e + 16, true), n = v.getUint16(e + 10, true); i < n; i++) {
+    if (v.getUint32(p, true) !== 0x02014b50) throw new Error('The Excel file looks damaged.');
+    const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true), off = v.getUint32(p + 42, true);
+    const name = dec.decode(b.subarray(p + 46, p + 46 + nl));
+    p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+    const start = off + 30 + v.getUint16(off + 26, true) + v.getUint16(off + 28, true);
+    files.set(name, { method, data: b.subarray(start, start + size) });
+  }
+  const text = async (name) => {
+    const f = files.get(name); if (!f) return null;
+    if (f.method === 0) return dec.decode(f.data);
+    if (f.method !== 8) throw new Error('This Excel file uses a format the tracker can\'t read. Save it again as .xlsx.');
+    return dec.decode(await new Response(new Blob([f.data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+  };
+  const xml = async (name) => { const t = await text(name); return t ? new DOMParser().parseFromString(t, 'application/xml') : null; };
+  const all = (node, tag) => [...node.getElementsByTagNameNS('*', tag)];
+  const wb = await xml('xl/workbook.xml'); if (!wb) throw new Error('This is not an Excel (.xlsx) file.');
+  const relDoc = await xml('xl/_rels/workbook.xml.rels');
+  const rels = Object.fromEntries(relDoc ? all(relDoc, 'Relationship').map((r) => [r.getAttribute('Id'), r.getAttribute('Target')]) : []);
+  const ss = await xml('xl/sharedStrings.xml');
+  const runText = (n) => all(n, 't').filter((t) => t.parentNode.localName !== 'rPh').map((t) => t.textContent).join('');
+  const shared = ss ? all(ss, 'si').map(runText) : [];
+  const colOf = (ref) => { let n = 0; for (const ch of (ref.match(/^[A-Z]+/) || [''])[0]) n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; };
+  const out = {};
+  for (const sh of all(wb, 'sheet')) {
+    const rid = [...sh.attributes].find((a) => a.localName === 'id' && a.prefix)?.value;
+    let target = rels[rid]; if (!target) continue;
+    target = target.startsWith('/') ? target.slice(1) : 'xl/' + target.replace(/^\.\//, '');
+    const doc = await xml(target); if (!doc) continue;
+    const rows = [];
+    all(doc, 'row').forEach((row, ri) => {
+      const cells = []; let next = 0;
+      all(row, 'c').forEach((c) => {
+        const ref = c.getAttribute('r'), col = ref ? colOf(ref) : next; next = col + 1;
+        const t = c.getAttribute('t'), vEl = all(c, 'v')[0], raw = vEl ? vEl.textContent : null;
+        cells[col] = t === 's' ? shared[+raw] ?? null : t === 'inlineStr' ? runText(c) : t === 'str' ? raw : t === 'b' ? raw === '1' : t === 'e' ? null : raw == null || raw === '' ? null : +raw;
+      });
+      rows[(+row.getAttribute('r') || ri + 1) - 1] = cells;
+    });
+    out[sh.getAttribute('name')] = rows;
+  }
+  return out;
+}
+
+// ---------- Import Excel: compare with the tracker, show the changes, then apply ----------
+const same = (a, b) => (a == null || a === '' ? b == null || b === '' : b != null && String(a).trim() === String(b).trim());
+function planImport(book) {
+  const plan = { updates: [], adds: [], warn: [], sheets: 0 };
+  const shown = (v, c) => (v == null || v === '' ? '(empty)' : c && c.t === 'money' ? money(v) : c && c.t === 'date' ? when(v) : String(v).length > 40 ? String(v).slice(0, 40) + '…' : String(v));
+  const sameKey = (a, b) => lc(a) === lc(b) || same(a, b);
+  const title = (sh, o, parent) => { const c = sh.cols.find((x) => x.need); const t = shown(o[c.field], c); const pn = parent && parent !== 'company' && parent !== o ? parent.name || parent.app : ''; return pn ? `${t} — ${pn}` : t; };
+  for (const sh of excelSheets(db)) {
+    if (sh.ro) continue;
+    const name = Object.keys(book).find((n) => lc(n) === lc(sh.name)); if (!name) continue;
+    const rows = book[name] || [], head = (rows[0] || []).map((h) => lc(h));
+    const at = (c) => head.indexOf(lc(c.h));
+    if (at({ h: ROW_ID }) < 0) { plan.warn.push(`${sh.name}: no "${ROW_ID}" column, so the sheet was skipped. Only files from Download Excel can be imported.`); continue; }
+    plan.sheets++;
+    const index = new Map(sh.rows().map((x) => [x.o.id, x]));
+    const seen = new Set();
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i]; if (!row || !row.some((x) => x != null && x !== '')) continue;
+      const cell = (c) => (at(c) >= 0 ? row[at(c)] : undefined);
+      const where = `${sh.name} row ${i + 1}`;
+      const id = XL.text(cell(sh.cols.find((c) => c.id)));
+      const v = {}; const bad = [];
+      for (const c of sh.cols) {
+        if (c.ro || c.id || !c.field || at(c) < 0) continue;
+        try { v[c.field] = c.p(cell(c)); } catch (err) { bad.push(`${c.h} ${err.message}`); continue; }
+        if (typeof v[c.field] === 'string' && looksSecret(v[c.field])) { delete v[c.field]; bad.push(`${c.h} looks like a password or key, so it was left out`); }
+      }
+      const pc = (k) => sh.cols.find((c) => c[k]);
+      if (pc('parentName')) v.parentName = XL.text(cell(pc('parentName')));
+      if (pc('parentClient')) v.parentClient = XL.text(cell(pc('parentClient')));
+      if (pc('parentId')) v.parentId = XL.text(cell(pc('parentId')));
+      bad.forEach((m) => plan.warn.push(`${where}: ${m}`));
+      if (id) {
+        if (seen.has(id)) { plan.warn.push(`${where}: the same Row ID appears twice — only the first was used.`); continue; }
+        seen.add(id);
+        const x = index.get(id);
+        if (!x) { plan.warn.push(`${where}: not found in the tracker (deleted there?), so it was skipped. To add it again, clear its Row ID.`); continue; }
+        const sets = [];
+        for (const c of sh.cols) {
+          if (!(c.field in v) || c.ro || c.id) continue;
+          const now = c.noClear ? c.get(x.o) : x.o[c.field];
+          if ((c.noClear || c.keepEmpty) && v[c.field] == null) continue;
+          if (c.p === XL.yes ? !!now !== v[c.field] : !same(now, v[c.field])) {
+            if (c.need && v[c.field] == null) { plan.warn.push(`${where}: ${c.h} can't be empty, so it was kept.`); continue; }
+            sets.push({ c, from: now, to: v[c.field] });
+          }
+        }
+        if (sets.length) plan.updates.push({ sh, x, sets, label: title(sh, x.o, x.p), lines: sets.map((s) => `${s.c.h}: ${shown(s.c.p === XL.yes ? (s.from ? 'Yes' : 'No') : s.from, s.c)} → ${shown(s.c.p === XL.yes ? (s.to ? 'Yes' : 'No') : s.to, s.c)}`) });
+      } else {
+        const needCol = sh.cols.find((c) => c.need);
+        if (v[needCol.field] == null) { plan.warn.push(`${where}: new row without ${needCol.h}, so it was skipped.`); continue; }
+        let parent = null;
+        if (sh.parent) {
+          parent = sh.parent(v);
+          if (!parent) { plan.warn.push(`${where}: no ${sh.parentWord} called "${v.parentName || ''}" in the tracker, so the row was skipped.`); continue; }
+        }
+        const pool = sh.rows().filter((x) => !parent || (parent === 'company' ? x.p === x.o && x.owner : x.p === parent));
+        if (pool.some((x) => sh.key.every((k) => sameKey(x.o[k], v[k])))) { plan.warn.push(`${where}: already in the tracker, so it wasn't added again.`); continue; }
+        if (plan.adds.some((a) => a.sh === sh && a.parent === parent && sh.key.every((k) => sameKey(a.v[k], v[k])))) { plan.warn.push(`${where}: same as a row above, so it wasn't added twice.`); continue; }
+        plan.adds.push({ sh, v, parent, label: title(sh, v, parent) });
+      }
+    }
+  }
+  return plan;
+}
+function applyImport(plan) {
+  const by = meName(), at = nowIso();
+  const put = (sh, o, top, field, value) => {
+    if (sh.kind === 'records' && top === o) {
+      if (field === 'note') { o.notes = o.notes || []; o.notes.push({ text: value, at, by }); log(o, 'imported', { note: 'Note added from Excel' }); return; }
+      if (field === 'month') return moveMonth(o, value, 'Changed in Excel');
+      setField(o, field, value); return;
+    }
+    if (sh.kind === 'apps' && top === o && field === 'status' && o.status !== value) (o.history = o.history || []).push({ at, by, type: 'status', from: o.status, to: value });
+    o[field] = value;
+  };
+  for (const u of plan.updates) {
+    const { o, p } = u.x;
+    u.sets.forEach((s) => put(u.sh, o, p, s.c.field, s.to));
+    if (p.history && u.sh.kind === 'records' && p !== o) log(p, 'imported', { note: `${u.sh.name}: changed in Excel` });
+    capFields(kindOf.get(p) || u.sh.kind, p); if (p.updatedAt) p.updatedAt = at; save(p);
+  }
+  for (const a of plan.adds) {
+    const fields = Object.fromEntries(Object.entries(a.v).filter(([k]) => !k.startsWith('parent')));
+    if (a.sh.list) {
+      const item = a.sh.create ? { ...a.sh.create(), ...fields } : { id: uid(), ...fields };
+      if (a.parent === 'company') { addItem('accounts', item); continue; }
+      (a.parent[a.sh.list] = a.parent[a.sh.list] || []).push(item);
+      if (a.sh.name === 'Project payments') log(a.parent, 'payment', { amount: item.amount, note: 'Added from Excel' });
+      if (a.parent.updatedAt) a.parent.updatedAt = at;
+      save(a.parent);
+    } else {
+      const { note, ...rest } = fields;
+      const o = { ...a.sh.create(), ...rest };
+      if (a.sh.kind === 'records') { if (note) o.notes.push({ text: note, at, by }); log(o, 'created', { to: o.month, note: 'Added from Excel' }); if (o.stage === 'Won' && !o.progress) o.progress = 'Yet to begin'; }
+      if (a.sh.kind === 'apps') o.history.push({ at, by, type: 'created', note: 'Added from Excel' });
+      addItem(a.sh.kind, o);
+    }
+  }
+}
+async function importExcel(file) {
+  let plan;
+  try { plan = planImport(await readXlsx(file)); }
+  catch (e) { return toast('Could not read that file: ' + e.message, true); }
+  if (!plan.sheets) return toast('No tracker sheets found. Use a file made with Download Excel.', true);
+  const n = plan.updates.length + plan.adds.length;
+  const group = (list, fmt) => { const m = new Map(); list.forEach((x) => { if (!m.has(x.sh.name)) m.set(x.sh.name, []); m.get(x.sh.name).push(x); }); return [...m].map(([k, xs]) => `<div class="imp-grp"><b>${esc(k)}</b> <span class="muted">${xs.length}</span><ul>${xs.slice(0, 40).map(fmt).join('')}${xs.length > 40 ? `<li class="muted">…and ${xs.length - 40} more</li>` : ''}</ul></div>`).join(''); };
+  openModal(`<h2>Import from Excel</h2>
+    <p class="muted">${esc(file.name)} · ${n ? `<b>${plan.adds.length}</b> new, <b>${plan.updates.length}</b> changed` : 'nothing to change — the tracker already matches this file'}</p>
+    <div class="imp-list">
+      ${plan.adds.length ? `<h3>New</h3>${group(plan.adds, (a) => `<li>${esc(a.label)}</li>`)}` : ''}
+      ${plan.updates.length ? `<h3>Changed</h3>${group(plan.updates, (u) => `<li><b>${esc(u.label)}</b><br><span class="muted">${u.lines.map(esc).join('<br>')}</span></li>`)}` : ''}
+      ${plan.warn.length ? `<h3>Skipped</h3><ul class="imp-warn">${plan.warn.slice(0, 60).map((w) => `<li>${esc(w)}</li>`).join('')}${plan.warn.length > 60 ? `<li>…and ${plan.warn.length - 60} more</li>` : ''}</ul>` : ''}
+    </div>
+    <p class="muted" style="margin-top:10px">Rows deleted in Excel are not deleted here.</p>`, () => {
+    if (!n) return;
+    applyImport(plan); toast(`Updated from Excel: ${plan.adds.length} new, ${plan.updates.length} changed`);
+  }, n ? 'Update tracker' : 'Close');
+  if (!n) $('#mCancel').hidden = true;
+}
+function pickExcel() {
+  if (!db) return toast('The tracker is offline. Import the file once it is working again.', true);
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  inp.onchange = () => inp.files[0] && importExcel(inp.files[0]); inp.click();
 }
 
 async function importFile(file) {
@@ -1388,8 +1677,25 @@ function openModal(html, onOk, okLabel = 'OK') {
   m.querySelectorAll('input').forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#mOk').click(); }));
 }
 
+// Shown when the database can't be reached: Excel from the copy saved on this device.
+function offlineHelp(copy) {
+  return `${copy ? `<p>The last copy saved on this device is from <b>${esc(when(copy.savedAt))}</b>. Passwords are not in it.</p>
+      <button class="primary" id="offXl">Download Excel</button>` : '<p>No copy of the tracker is saved on this device yet, so there is nothing to download here.</p>'}
+    <ol class="offline-steps"><li>Keep working in the Excel file: change cells or add rows at the bottom.</li>
+      <li>Leave the “Row ID” column as it is (empty for new rows).</li>
+      <li>When the tracker works again, click <b>Import Excel</b> in the sidebar and choose the file.</li></ol>`;
+}
+function showOffline(e) {
+  setSaveState('Offline — not connected', true);
+  $('#main').innerHTML = `<div class="page offline"><h1>The tracker can't reach its database</h1>
+    <div class="callout"><b>Nothing can be loaded or saved right now</b>${esc(e && e.message ? e.message : 'Connection failed')}</div>
+    <div class="card" style="margin-top:14px">${offlineHelp(offlineCopy())}<button id="offRetry" style="margin-top:10px">Try again</button></div></div>`;
+  if ($('#offXl')) $('#offXl').onclick = downloadExcel;
+  $('#offRetry').onclick = () => location.reload();
+}
+
 // ---------- sign-in & start ----------
-function showLogin(msg = '') {
+function showLogin(msg = '', offline = false) {
   $('#app').hidden = true; $('#login').hidden = false;
   $('#login').innerHTML = `<div class="login-card">
     <div class="brand dark"><img src="/Images/logo-wordmark.png" alt="Foundly" class="logo"><span>Tracker</span></div>
@@ -1399,12 +1705,14 @@ function showLogin(msg = '') {
     <div class="field"><label>Email</label><input id="lEmail" type="email" autocomplete="username"></div>
     <div class="field" style="margin-top:10px"><label>Password</label><input id="lPass" type="password" autocomplete="current-password"></div>
     <button class="primary" id="lGo" style="width:100%;margin-top:14px">Sign in</button>
-    <button class="ghost" id="lLink" style="width:100%;margin-top:6px">Forgot password? Email me a sign-in link</button>`}
+    <button class="ghost" id="lLink" style="width:100%;margin-top:6px">Forgot password? Email me a sign-in link</button>
+    ${offline && offlineCopy() ? `<div class="offline-login"><b>Tracker not reachable?</b>${offlineHelp(offlineCopy())}</div>` : ''}`}
   </div>`;
+  if ($('#offXl')) $('#offXl').onclick = downloadExcel;
   if (!sb) return;
   const go = async () => {
     const { error } = await sb.auth.signInWithPassword({ email: $('#lEmail').value.trim(), password: $('#lPass').value });
-    if (error) showLogin(esc(error.message));
+    if (error) showLogin(esc(error.message), error.status === 0 || /fetch|network|timed? ?out|load failed/i.test(error.message));
   };
   $('#lGo').onclick = go;
   $('#lPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
@@ -1430,17 +1738,19 @@ async function start(session) {
   try {
     await loadAll();
   } catch (e) {
-    $('#main').innerHTML = `<div class="callout"><b>Couldn't load data</b>${esc(e.message)}</div>`; return;
+    showOffline(e); return;
   }
+  keepOfflineCopy();
   setSaveState('All changes saved automatically');
   channel = sb.channel('items').on('postgres_changes', { event: '*', schema: 'public', table: 'items' }, applyRemote).subscribe();
   ui.view = location.hash.slice(1) || 'dashboard';
   render();
 }
 
-$('#signOut').onclick = async () => { lockVault(); if (dirty.size) await flush(); await sb.auth.signOut(); };
+$('#signOut').onclick = async () => { lockVault(); if (dirty.size) await flush(); dropOfflineCopy(); await sb.auth.signOut(); };
 $('#backup').onclick = downloadBackup;
 $('#excelBtn').onclick = downloadExcel;
+$('#importXl').onclick = pickExcel;
 $('#themeBtn').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
 document.addEventListener('keydown', (e) => {
   if (e.key !== '/' || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || !db) return;
