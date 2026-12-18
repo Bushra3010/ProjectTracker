@@ -20,7 +20,7 @@ grant execute on function public.am_i_allowed() to authenticated;
 -- 2. All tracker data. One row per lead/project, retainer, channel, expense, to-do or company login.
 create table if not exists public.items (
   id          text primary key,
-  kind        text not null check (kind in ('records','retainers','marketing','expenses','todos','accounts')),
+  kind        text not null check (kind in ('records','retainers','marketing','expenses','todos','accounts','apps')),
   data        jsonb not null,
   version     integer not null default 1,
   updated_at  timestamptz not null default now(),

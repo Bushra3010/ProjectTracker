@@ -17,17 +17,50 @@ const SECRET_PATTERNS = [
 ];
 const looksSecret = (s) => typeof s === 'string' && SECRET_PATTERNS.some((p) => p.test(s));
 
+// ---------- password vault (encrypted in the browser) ----------
+// Each password is encrypted with AES-256-GCM, using a key made from the team's vault passphrase
+// (PBKDF2-SHA256, 310,000 rounds, its own random salt). Only the scrambled result is saved, written
+// as hex, so Supabase never holds a readable password. The passphrase itself is never saved
+// anywhere: it lives in this tab's memory until you lock the vault, sign out or close the tab.
+const VAULT_ROUNDS = 310000;
+let vaultPass = null, vaultTimer = null;
+const keyCache = new Map();
+const toHex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const fromHex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
+async function vaultKey(pass, saltHex) {
+  const k = pass + '|' + saltHex;
+  if (!keyCache.has(k)) {
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+    keyCache.set(k, await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: fromHex(saltHex), iterations: VAULT_ROUNDS }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']));
+  }
+  return keyCache.get(k);
+}
+async function encryptSecret(plain, pass) {
+  const salt = toHex(crypto.getRandomValues(new Uint8Array(16))), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await vaultKey(pass, salt), new TextEncoder().encode(plain));
+  return { v: 1, salt, iv: toHex(iv), ct: toHex(ct) };
+}
+async function decryptSecret(enc, pass) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromHex(enc.iv) }, await vaultKey(pass, enc.salt), fromHex(enc.ct));
+  return new TextDecoder().decode(pt);
+}
+const syncLockBtn = () => { const b = document.getElementById('lockVault'); if (b) b.hidden = !vaultPass; };
+function lockVault() { vaultPass = null; keyCache.clear(); clearTimeout(vaultTimer); if (ui && ui.view === 'credentials') render(); }
+const touchVault = () => { clearTimeout(vaultTimer); vaultTimer = setTimeout(() => { lockVault(); toast('Password vault locked after 15 minutes'); }, 15 * 60 * 1000); };
+
 let db = null;
-const ui = { view: 'dashboard', month: null, stage: 'all', search: '', projMonth: 'all', openId: null, selected: new Set() };
+const ui = { projView: (() => { try { return localStorage.getItem('tracker-projview') || 'board'; } catch (e) { return 'board'; } })(), view: 'dashboard', month: null, stage: 'all', search: '', projMonth: 'all', openId: null, selected: new Set() };
 
 // ---------- helpers ----------
 const $ = (sel, el = document) => el.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Math.random().toString(36).slice(2, 12);
 const nowIso = () => new Date().toISOString();
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }; // local date, not UTC
 const thisMonth = () => today().slice(0, 7);
 const money = (n) => (n == null || n === '' || isNaN(n) ? '—' : '₹' + Number(n).toLocaleString('en-IN', { maximumFractionDigits: 0 }));
+// short Indian-style amounts for tight spaces: ₹8.5K, ₹1.2L, ₹2.1Cr
+const moneyShort = (n) => { n = +n || 0; if (!n) return '₹0'; const f = (x) => (Math.round(x * 10) / 10).toString(); return n >= 1e7 ? `₹${f(n / 1e7)}Cr` : n >= 1e5 ? `₹${f(n / 1e5)}L` : n >= 1e3 ? `₹${f(n / 1e3)}K` : `₹${n}`; };
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const monthLabel = (m) => (m ? `${MONTHS[+m.slice(5, 7) - 1]} ${m.slice(0, 4)}` : '—');
 const addMonths = (m, n) => { const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
@@ -35,6 +68,12 @@ const when = (iso) => { if (!iso) return ''; const d = new Date(iso); return d.t
 const paid = (r) => (r.payments || []).reduce((s, p) => s + (+p.amount || 0), 0);
 const isProject = (r) => r.stage === 'Won';
 const byId = (id) => db.records.find((r) => r.id === id);
+// Names start each word with a capital: "abhijeet ambade" → "Abhijeet Ambade". Small joining words (and, of, to…) stay small
+// unless they come first, and letters already in capitals stay as they are ("NGO", "CRM").
+const SMALL_WORDS = new Set(['and', 'or', 'of', 'the', 'to', 'for', 'in', 'on', 'at', 'by', 'a', 'an']);
+const capName = (s) => (typeof s === 'string' ? s.replace(/(^|[\s(\-–/&,])(\p{Ll}[\p{L}\p{N}'’.]*)/gu, (m, pre, w, i) => (i > 0 && SMALL_WORDS.has(w) ? m : pre + w[0].toUpperCase() + w.slice(1))) : s);
+const NAME_FIELDS = { records: ['name'], apps: ['app', 'client'], retainers: ['client'] };
+const capFields = (kind, o) => { (NAME_FIELDS[kind] || []).forEach((k) => { if (typeof o[k] === 'string') o[k] = capName(o[k]); }); return o; };
 const pillClass = (s) => String(s).replace(/\s/g, '');
 const stageCls = (s) => 's-' + pillClass(s || 'New');
 const progCls = (p) => 'p-' + pillClass(p || 'Yet to begin');
@@ -110,7 +149,7 @@ function guard(value) {
 // ---------- persistence (Supabase) ----------
 // Every lead, retainer, expense… is one row in public.items: { id, kind, data, version }.
 // Saving only sends the rows that changed. "version" stops two people silently overwriting each other.
-const KINDS = ['records', 'retainers', 'marketing', 'expenses', 'todos', 'accounts'];
+const KINDS = ['records', 'retainers', 'marketing', 'expenses', 'todos', 'accounts', 'apps'];
 const cfg = window.TRACKER_CONFIG || {};
 const sb = window.supabase && cfg.SUPABASE_URL && !cfg.SUPABASE_URL.includes('YOUR-PROJECT') ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY) : null;
 let me = null; // signed-in user's email
@@ -122,7 +161,7 @@ let saveTimer = null, saving = false;
 
 function setSaveState(text, err = false) { const el = $('#saveState'); el.textContent = text; el.className = 'savestate' + (err ? ' err' : ''); }
 
-function track(kind, obj, version) { kindOf.set(obj, kind); if (version != null) versionOf.set(obj, version); return obj; }
+function track(kind, obj, version) { capFields(kind, obj); kindOf.set(obj, kind); if (version != null) versionOf.set(obj, version); return obj; }
 function addItem(kind, obj) { db[kind].push(track(kind, obj)); save(obj); return obj; }
 
 function save(...objs) {
@@ -167,7 +206,7 @@ async function flush() {
 // Someone else saved this item since we loaded it: show their version, ask to redo.
 async function resolveConflict(obj, kind) {
   const fresh = await reloadItem(obj, kind);
-  const name = fresh ? fresh.name || fresh.client || fresh.platform || fresh.item || fresh.text || fresh.label : 'This item';
+  const name = fresh ? fresh.name || fresh.app || fresh.client || fresh.platform || fresh.item || fresh.text || fresh.label : 'This item';
   toast(`${name || 'This item'} was changed by your teammate at the same moment. Their version is shown now — please make your change again.`, true);
 }
 async function reloadItem(obj, kind) {
@@ -253,6 +292,7 @@ function log(r, type, extra = {}) {
 // Central place every record edit goes through, so history is always kept.
 function setField(r, key, value) {
   if (typeof value === 'string') { value = value.trim(); if (!guard(value)) return false; if (value === '') value = null; }
+  if (key === 'name') value = capName(value);
   const old = r[key];
   if (old === value) return true;
   r[key] = value;
@@ -284,13 +324,22 @@ function moveMonth(r, to, reason) {
 function go(view) { ui.view = view; location.hash = view; render(); }
 window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (v && v !== ui.view) { ui.view = v; render(); } });
 $('#nav').addEventListener('click', (e) => { const a = e.target.closest('a[data-view]'); if (a) go(a.dataset.view); });
+$('#mbar').addEventListener('click', (e) => { const a = e.target.closest('a[data-view]'); if (a) go(a.dataset.view); });
+const toggleMenu = (open) => document.body.classList.toggle('menu-open', open);
+$('#menuBtn').onclick = () => toggleMenu(true);
+$('#mMore').onclick = () => toggleMenu(true);
+$('#navBack').onclick = () => toggleMenu(false);
 
 function render() {
   if (!db) return;
-  document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === ui.view));
+  document.querySelectorAll('#nav a, #mbar a').forEach((a) => a.classList.toggle('active', a.dataset.view === ui.view));
+  const navLink = document.querySelector(`#nav a[data-view="${ui.view}"]`);
+  $('#mTitle').textContent = navLink ? navLink.textContent.trim().replace(/\s*\d+$/, '') : 'Dashboard';
+  $('#mMore').classList.toggle('active', !['dashboard', 'leads', 'projects', 'todos'].includes(ui.view));
+  document.body.classList.remove('menu-open');
   const open = allCreds().filter((c) => c.status !== CRED_DONE).length;
   $('#credBadge').textContent = open || '';
-  const views = { dashboard: renderDashboard, leads: renderLeads, projects: renderProjects, retainers: renderRetainers, marketing: renderMarketing, expenses: renderExpenses, todos: renderTodos, credentials: renderCredentials };
+  const views = { dashboard: renderDashboard, leads: renderLeads, projects: renderProjects, retainers: renderRetainers, marketing: renderMarketing, expenses: renderExpenses, todos: renderTodos, credentials: renderCredentials, apps: renderApps };
   const fresh = ui.lastView !== ui.view; ui.lastView = ui.view;
   $('#main').classList.toggle('no-anim', !fresh);
   (views[ui.view] || renderDashboard)();
@@ -336,6 +385,27 @@ function renderDashboard() {
   const openVal = open.reduce((s, r) => s + (+r.dealAmount || 0), 0);
   const pct = dealTotal ? (collected / dealTotal) * 100 : 0;
 
+  // Overall revenue = money actually received: project payments + Play Store payments, by the date received.
+  // A project payment with no date (most imported ones) is counted in the project's own month.
+  const projPays = R.filter(isProject).flatMap((r) => (r.payments || []).map((p) => ({ date: p.date || (r.month ? r.month + '-01' : null), undated: !p.date, amount: +p.amount || 0 })));
+  const appPays = db.apps.flatMap((a) => (a.payments || []).map((p) => ({ date: p.date, amount: +p.amount || 0 })));
+  const sumIn = (list, m) => list.filter((p) => (p.date || '').slice(0, 7) === m).reduce((s, p) => s + p.amount, 0);
+  const mo = thisMonth();
+  const revProjNow = sumIn(projPays, mo), revAppsNow = sumIn(appPays, mo);
+  const appsReceived = appPays.reduce((s, p) => s + p.amount, 0);
+  const appsMonthly = Math.round((db.apps.filter(chargingWeekly).reduce((s, a) => s + (+a.weeklyFee || 0), 0) * 52) / 12);
+  const undated = projPays.filter((p) => p.undated).reduce((s, p) => s + p.amount, 0);
+  const firstRev = [...projPays, ...appPays].map((p) => (p.date || '').slice(0, 7)).filter(Boolean).sort()[0] || mo;
+  const revMonths = []; for (let m = mo; m >= firstRev && revMonths.length < 12; m = addMonths(m, -1)) revMonths.push(m);
+  const revRows = revMonths.map((m) => ({ m, proj: sumIn(projPays, m), apps: sumIn(appPays, m) })).map((x) => ({ ...x, total: x.proj + x.apps }));
+  const maxRev = Math.max(1, ...revRows.map((x) => x.total));
+  const revTable = `<table id="revTable"><thead><tr><th>Month</th><th class="num">Projects</th><th class="num">Play Store</th><th class="num">Total revenue</th><th style="width:34%"></th></tr></thead><tbody>
+    ${revRows.map((x) => `<tr><td><b>${x.m === mo ? 'This month' : monthLabel(x.m)}</b></td><td class="num ${x.proj ? '' : 'muted'}">${x.proj ? money(x.proj) : '—'}</td><td class="num ${x.apps ? '' : 'muted'}">${x.apps ? money(x.apps) : '—'}</td><td class="num"><b>${money(x.total)}</b></td>
+      <td><div class="pbar" data-tip="<b>${monthLabel(x.m)}</b><br>Projects: ${money(x.proj)}<br>Play Store: ${money(x.apps)}<br>Total: ${money(x.total)}">${x.proj ? `<i style="width:${(x.proj / maxRev) * 100}%;background:var(--c-violet)"></i>` : ''}${x.apps ? `<i style="width:${(x.apps / maxRev) * 100}%;background:var(--c-green)"></i>` : ''}</div></td></tr>`).join('')}
+    </tbody><tfoot><tr><td><b>Total</b></td><td class="num"><b>${money(revRows.reduce((s, x) => s + x.proj, 0))}</b></td><td class="num"><b>${money(revRows.reduce((s, x) => s + x.apps, 0))}</b></td><td class="num"><b>${money(revRows.reduce((s, x) => s + x.total, 0))}</b></td><td></td></tr></tfoot></table>
+    <div class="legend"><span style="--c:var(--c-violet)">Projects</span><span style="--c:var(--c-green)">Play Store apps</span></div>
+    ${undated ? `<p class="muted" style="font-size:12.5px;margin-top:6px">${money(undated)} of project payments have no date (mostly imported from the sheet), so each is counted in its project's month. Add the real date in the project's payments to move it to the right month.</p>` : ''}`;
+
   // pipeline: how many leads sit in each stage (all months)
   const stageN = STAGES.map((st) => ({ st, n: R.filter((r) => r.stage === st).length, v: R.filter((r) => r.stage === st).reduce((s, r) => s + (+r.dealAmount || 0), 0) }));
   const maxN = Math.max(1, ...stageN.map((x) => x.n));
@@ -357,11 +427,11 @@ function renderDashboard() {
       Some rows in the spreadsheet had no date or a blank status, so the tracker made an assumption. They're marked with ⚠ in the lists.</div>` : ''}
     <div class="cards">
       ${stat('Open leads', open.length, money(openVal) + ' potential', { tone: 'blue', icon: 'leads', go: 'leads:open' })}
-      ${stat('Active projects', active.length, projects.length + ' won in total', { tone: 'violet', icon: 'rocket', go: 'projects' })}
-      ${stat('Won deal value', dealTotal, 'across all projects', { tone: 'green', icon: 'trophy', fmt: 'money', go: 'projects' })}
-      ${stat('Collected', collected, 'of won value', { tone: 'aqua', ring: pct, fmt: 'money', go: 'projects' })}
-      ${stat('Outstanding', dealTotal - collected, 'still to be paid', { tone: 'orange', icon: 'wallet', fmt: 'money', go: 'projects' })}
-      ${stat('Monthly retainers', retainerTotal, 'active per month', { tone: 'pink', icon: 'repeat', fmt: 'money', go: 'retainers' })}
+      ${stat('Active projects', active.length, `${projects.length} won · ${moneyShort(dealTotal)} value`, { tone: 'violet', icon: 'rocket', go: 'projects' })}
+      ${stat('Revenue this month', revProjNow + revAppsNow, `Projects ${moneyShort(revProjNow)} · Play Store ${moneyShort(revAppsNow)}`, { tone: 'green', icon: 'trophy', fmt: 'money' })}
+      ${stat('Total collected', collected + appsReceived, `Projects ${moneyShort(collected)} · Play Store ${moneyShort(appsReceived)}`, { tone: 'aqua', icon: 'chart', fmt: 'money' })}
+      ${stat('Outstanding', dealTotal - collected, 'still to be paid on projects', { tone: 'orange', icon: 'wallet', fmt: 'money', go: 'projects' })}
+      ${stat('Monthly recurring', retainerTotal + appsMonthly, `Retainers ${moneyShort(retainerTotal)} · Play Store ${moneyShort(appsMonthly)}`, { tone: 'pink', icon: 'repeat', fmt: 'money', go: 'retainers' })}
       ${stat('Follow-ups due', due.length, due.length ? 'see the list below' : 'all clear', { tone: 'yellow', icon: 'bell' })}
       ${stat('Logins to secure', allCreds().filter((c) => c.status !== CRED_DONE).length, 'see Credentials', { tone: 'red', icon: 'lock', go: 'credentials' })}
     </div>
@@ -371,7 +441,9 @@ function renderDashboard() {
         <div class="cols">${cols}</div><div class="xlabels">${per.map((x) => `<span>${MONTHS[+x.m.slice(5, 7) - 1]}${x.m.slice(2, 4) !== thisMonth().slice(2, 4) ? " '" + x.m.slice(2, 4) : ''}</span>`).join('')}</div>
         <div class="legend"><span style="--c:var(--c-green)">Won</span><span style="--c:var(--c-blue)">Open</span><span style="--c:var(--c-red)">Lost</span></div></div>
     </div>
-    <h2 style="--h:var(--c-blue)">By month</h2>
+    <h2 style="--h:var(--c-green)">Revenue by month</h2>
+    ${revTable}
+    <h2 style="--h:var(--c-blue)">Leads by month</h2>
     <table><thead><tr><th>Month</th><th class="num">Leads</th><th class="num">Open</th><th class="num">Won</th><th class="num">Lost</th>
       <th class="num">Won value</th><th class="num">Collected</th><th class="num">Moved in</th><th class="num">Moved out</th></tr></thead><tbody>${rows}</tbody></table>
     <h2 style="--h:var(--c-yellow)">Follow-ups due</h2>
@@ -417,6 +489,10 @@ function renderLeads() {
   const counts = Object.fromEntries(STAGES.map((s) => [s, list.filter((r) => r.stage === s).length]));
   const openCount = list.filter((r) => OPEN_STAGES.includes(r.stage)).length;
   const allCount = list.length;
+  const sumOf = (rs) => rs.reduce((t, r) => t + (+r.dealAmount || 0), 0);
+  const val = Object.fromEntries(STAGES.map((s) => [s, sumOf(list.filter((r) => r.stage === s))]));
+  const openVal = sumOf(list.filter((r) => OPEN_STAGES.includes(r.stage))), allVal = sumOf(list);
+  const chip = (s, label, n, v, tone) => `<span class="chip tone-${tone} ${ui.stage === s ? 'on' : ''}" data-s="${s}" title="${esc(label)}: ${n} lead${n === 1 ? '' : 's'} · ${money(v)} deal value">${label} <small>${n}</small><em class="cv">${moneyShort(v)}</em></span>`;
   if (ui.reviewOnly) list = list.filter((r) => r.needsReview);
   if (ui.stage === 'open') list = list.filter((r) => OPEN_STAGES.includes(r.stage));
   else if (ui.stage !== 'all') list = list.filter((r) => r.stage === ui.stage);
@@ -436,9 +512,8 @@ function renderLeads() {
     </div>
     <div class="row" style="margin-bottom:12px">
       <div class="chips" id="stageChips">
-        <span class="chip tone-gray ${ui.stage === 'all' ? 'on' : ''}" data-s="all">All <small>${allCount}</small></span>
-        <span class="chip tone-violet ${ui.stage === 'open' ? 'on' : ''}" data-s="open">Open <small>${openCount}</small></span>
-        ${STAGES.map((st) => `<span class="chip tone-${STAGE_TONE[st]} ${ui.stage === st ? 'on' : ''}" data-s="${st}">${st} <small>${counts[st]}</small></span>`).join('')}
+        ${chip('all', 'All', allCount, allVal, 'gray')}${chip('open', 'Open', openCount, openVal, 'violet')}
+        ${STAGES.map((st) => chip(st, st, counts[st], val[st], STAGE_TONE[st])).join('')}
         ${ui.reviewOnly ? `<span class="chip tone-orange on" id="reviewChip" title="Click to clear">⚠ Needs a check ✕</span>` : ''}
       </div>
     </div>
@@ -483,16 +558,16 @@ function leadTable(list, { select = false, compact = false } = {}) {
       const moves = (r.history || []).filter((h) => h.type === 'month_moved');
       const last = (r.notes || [])[r.notes.length - 1];
       return `<tr class="click" data-id="${r.id}">
-        ${select ? `<td data-stop><input type="checkbox" class="sel" ${ui.selected.has(r.id) ? 'checked' : ''}></td>` : ''}
-        <td><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}
+        ${select ? `<td class="c-sel" data-stop><input type="checkbox" class="sel" ${ui.selected.has(r.id) ? 'checked' : ''}></td>` : ''}
+        <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}
           ${moves.length ? `<span class="moved" title="${esc(moves.map((m) => monthLabel(m.from) + ' → ' + monthLabel(m.to)).join(', '))}">moved from ${monthLabel(moves[moves.length - 1].from)}</span>` : ''}
           ${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}${compact ? `<div class="cell-muted">${monthLabel(r.month)}</div>` : ''}</div></div></td>
-        <td>${esc(r.phone || '')}${r.email ? `<div class="cell-muted">${esc(r.email)}</div>` : ''}</td>
-        <td data-stop><select class="stageSel ${stageCls(r.stage)}">${STAGES.map((s) => `<option ${s === r.stage ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
-        <td class="num">${money(r.dealAmount)}</td>
-        <td>${esc(r.nextStep || '')}${!compact && r.followUp ? `<div class="cell-muted ${r.followUp <= today() ? 'flag' : ''}">Follow up ${when(r.followUp)}</div>` : ''}</td>
-        <td>${compact ? `<span class="flag">${when(r.followUp)}</span>` : `<span class="cell-muted">${esc(last ? last.text : '')}</span>`}</td>
-        <td data-stop><button class="ghost moveBtn" title="Move to another month">Move</button></td></tr>`;
+        <td class="c-contact">${r.phone ? `<a class="tel" href="tel:${esc(String(r.phone).replace(/[^\d+]/g, ''))}" data-stop>${esc(r.phone)}</a>` : ''}${r.email ? `<div class="cell-muted">${esc(r.email)}</div>` : ''}</td>
+        <td class="c-stage" data-stop><select class="stageSel ${stageCls(r.stage)}">${STAGES.map((s) => `<option ${s === r.stage ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+        <td class="num c-deal" data-label="Deal">${money(r.dealAmount)}</td>
+        <td class="c-next ${r.nextStep || (!compact && r.followUp) ? '' : 'blank'}">${esc(r.nextStep || '')}${!compact && r.followUp ? `<div class="cell-muted ${r.followUp <= today() ? 'flag' : ''}">Follow up ${when(r.followUp)}</div>` : ''}</td>
+        <td class="c-note ${compact || last ? '' : 'blank'}">${compact ? `<span class="flag">${when(r.followUp)}</span>` : `<span class="cell-muted">${esc(last ? last.text : '')}</span>`}</td>
+        <td class="c-move" data-stop><button class="ghost moveBtn" title="Move to another month">Move</button></td></tr>`;
     }).join('')}</tbody></table>`;
 }
 
@@ -515,7 +590,7 @@ function updateSel() {
 }
 
 function addLead(month) {
-  const r = { id: uid(), name: 'New lead', phone: null, email: null, requirement: null, source: 'Manual', month, date: today(), stage: 'New',
+  const r = { id: uid(), name: 'New Lead', phone: null, email: null, requirement: null, source: 'Manual', month, date: today(), stage: 'New',
     nextStep: null, followUp: null, progress: null, dealAmount: null, payments: [], notes: [], credentials: [], history: [], createdAt: nowIso(), updatedAt: nowIso() };
   log(r, 'created', { to: month, note: `Added to ${monthLabel(month)}` });
   addItem('records', r); openDrawer(r.id); render();
@@ -544,11 +619,13 @@ function renderProjects() {
   const list = projects.filter((r) => ui.projMonth === 'all' || r.month === ui.projMonth);
   const deal = list.reduce((s, r) => s + (+r.dealAmount || 0), 0), got = list.reduce((s, r) => s + paid(r), 0);
   $('#main').innerHTML = `
-    <h1>Projects</h1><p class="sub">Won leads, from kickoff to delivery. Drag a card to change its progress; click it for payments, notes and history.</p>
-    <div class="tabs"><span class="tab ${ui.projMonth === 'all' ? 'active' : ''}" data-m="all">All<small>${projects.length}</small></span>
+    <h1>Projects</h1><p class="sub">Won leads, from kickoff to delivery. ${ui.projView === 'table' ? 'Click a column title to sort; change progress right in the table; click a row' : 'Drag a card to change its progress; click it'} for payments, notes and history.</p>
+    <div class="row" style="margin-bottom:16px;align-items:flex-start"><div class="tabs" style="margin:0"><span class="tab ${ui.projMonth === 'all' ? 'active' : ''}" data-m="all">All<small>${projects.length}</small></span>
       ${months.map((m) => `<span class="tab ${ui.projMonth === m ? 'active' : ''}" data-m="${m}">${monthLabel(m)}<small>${projects.filter((r) => r.month === m).length}</small></span>`).join('')}</div>
+      <span class="spacer"></span>
+      <div class="seg" id="projView" role="group" aria-label="View"><button data-v="board" class="${ui.projView !== 'table' ? 'on' : ''}">${SVG('<rect x="3" y="3" width="5" height="18" rx="1.5"/><rect x="10" y="3" width="5" height="12" rx="1.5"/><rect x="17" y="3" width="4" height="8" rx="1.5"/>')}Board</button><button data-v="table" class="${ui.projView === 'table' ? 'on' : ''}">${SVG('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 4v16"/>')}Table</button></div></div>
     <div class="cards" style="margin-bottom:18px">${stat('Deal value', deal, list.length + ' projects', { tone: 'green', icon: 'trophy', fmt: 'money' })}${stat('Collected', got, 'of deal value', { tone: 'aqua', ring: deal ? (got / deal) * 100 : 0, fmt: 'money' })}${stat('Outstanding', deal - got, 'still to be paid', { tone: 'orange', icon: 'wallet', fmt: 'money' })}</div>
-    <div class="board">${PROGRESS.map((p) => {
+    ${ui.projView === 'table' ? projectTable(list) : `<div class="board">${PROGRESS.map((p) => {
       const cards = list.filter((r) => (r.progress || 'Yet to begin') === p);
       return `<div class="col tone-${PROG_TONE[p]}" data-p="${p}"><h4><span><span class="dot"></span>${p}</span><span class="count">${cards.length}</span></h4>${cards.length ? '' : '<div class="empty-col">Drop a project here</div>'}
         ${cards.map((r) => { const pd = paid(r), d = +r.dealAmount || 0; return `<div class="pcard" draggable="true" data-id="${r.id}">
@@ -556,7 +633,9 @@ function renderProjects() {
           <div class="meta"><b>${money(d)}</b><span>${monthLabel(r.month)}</span></div>
           <div class="meta"><span>Paid ${money(pd)}</span><span class="${d - pd > 0 ? 'money-neg' : 'money-pos'}">${d - pd > 0 ? money(d - pd) + ' due' : 'Paid up'}</span></div>
           <div class="bar"><i style="width:${d ? Math.min(100, (pd / d) * 100) : 0}%"></i></div></div>`; }).join('')}</div>`;
-    }).join('')}</div>`;
+    }).join('')}</div>`}`;
+  $('#projView').querySelectorAll('[data-v]').forEach((b) => b.addEventListener('click', () => { ui.projView = b.dataset.v; try { localStorage.setItem('tracker-projview', ui.projView); } catch (e) {} $('#main').classList.add('no-anim'); renderProjects(); }));
+  bindProjectTable();
   $('#main').querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => { ui.projMonth = t.dataset.m; $('#main').classList.add('no-anim'); renderProjects(); }));
   $('#main').querySelectorAll('.pcard').forEach((c) => {
     c.addEventListener('click', () => openDrawer(c.dataset.id));
@@ -567,6 +646,49 @@ function renderProjects() {
     col.addEventListener('dragover', (e) => { e.preventDefault(); col.classList.add('over'); });
     col.addEventListener('dragleave', () => col.classList.remove('over'));
     col.addEventListener('drop', (e) => { e.preventDefault(); col.classList.remove('over'); const r = byId(e.dataTransfer.getData('text/plain')); if (r && r.progress !== col.dataset.p) { setField(r, 'progress', col.dataset.p); toast(`${r.name} → ${col.dataset.p}`); render(); } });
+  });
+}
+
+// projects as a sortable table
+const PROJ_COLS = [
+  { key: 'name', label: 'Project', get: (r) => (r.name || '').toLowerCase() },
+  { key: 'month', label: 'Month', get: (r) => r.month || '' },
+  { key: 'progress', label: 'Progress', get: (r) => PROGRESS.indexOf(r.progress || 'Yet to begin') },
+  { key: 'deal', label: 'Deal', num: true, get: (r) => +r.dealAmount || 0 },
+  { key: 'paid', label: 'Paid', num: true, get: (r) => paid(r) },
+  { key: 'due', label: 'Due', num: true, get: (r) => (+r.dealAmount || 0) - paid(r) },
+  { key: 'pct', label: 'Collected', get: (r) => ((+r.dealAmount || 0) ? paid(r) / r.dealAmount : 0) },
+  { key: 'next', label: 'Next step', get: (r) => (r.nextStep || '').toLowerCase() },
+];
+function projectTable(list) {
+  if (!list.length) return '<div class="empty"><span class="big">🚀</span>No projects here yet. Set a lead\'s stage to “Won” to see it here.</div>';
+  const sort = ui.projSort || { key: 'progress', dir: 1 };
+  const col = PROJ_COLS.find((c) => c.key === sort.key) || PROJ_COLS[2];
+  const rows = [...list].sort((a, b) => { const x = col.get(a), y = col.get(b); return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || (a.name || '').localeCompare(b.name || ''); });
+  const tot = (f) => money(list.reduce((s, r) => s + f(r), 0));
+  return `<table id="projTable"><thead><tr>${PROJ_COLS.map((c) => `<th class="sortable ${c.num ? 'num' : ''} ${c.key === col.key ? 'sorted' : ''}" data-sort="${c.key}">${c.label}<span class="arrow">${c.key === col.key ? (sort.dir > 0 ? '▲' : '▼') : '↕'}</span></th>`).join('')}</tr></thead><tbody>
+    ${rows.map((r) => { const d = +r.dealAmount || 0, pd = paid(r), pr = r.progress || 'Yet to begin', pc = d ? Math.min(100, (pd / d) * 100) : 0;
+      return `<tr class="click" data-id="${r.id}">
+        <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}</div></div></td>
+        <td class="c-month" style="white-space:nowrap">${monthLabel(r.month)}</td>
+        <td class="c-stage" data-stop><select class="stageSel progSel tone-${PROG_TONE[pr]}">${PROGRESS.map((p) => `<option ${p === pr ? 'selected' : ''}>${p}</option>`).join('')}</select></td>
+        <td class="num c-deal" data-label="Deal"><b>${money(d)}</b></td><td class="num money-pos c-paid" data-label="Paid">${money(pd)}</td>
+        <td data-label="Due" class="num c-due ${d - pd > 0 ? 'money-neg' : 'money-pos'}">${d - pd > 0 ? money(d - pd) : 'Paid up'}</td>
+        <td class="c-pct" style="min-width:110px"><div class="minibar"><div class="bar" style="margin:0;flex:1"><i style="width:${pc}%"></i></div><span>${Math.round(pc)}%</span></div></td>
+        <td class="cell-muted c-next ${r.nextStep ? '' : 'blank'}" style="max-width:220px">${esc(r.nextStep || '')}</td></tr>`; }).join('')}</tbody>
+    <tfoot><tr><td><b>${list.length} projects</b></td><td></td><td></td><td class="num"><b>${tot((r) => +r.dealAmount || 0)}</b></td><td class="num"><b>${tot(paid)}</b></td><td class="num"><b>${tot((r) => (+r.dealAmount || 0) - paid(r))}</b></td><td></td><td></td></tr></tfoot></table>`;
+}
+function bindProjectTable() {
+  const t = $('#projTable'); if (!t) return;
+  t.querySelectorAll('th[data-sort]').forEach((th) => th.addEventListener('click', () => {
+    const s = ui.projSort || { key: 'progress', dir: 1 };
+    ui.projSort = { key: th.dataset.sort, dir: s.key === th.dataset.sort ? -s.dir : 1 };
+    $('#main').classList.add('no-anim'); renderProjects();
+  }));
+  t.querySelectorAll('tbody tr').forEach((tr) => {
+    const r = byId(tr.dataset.id);
+    tr.addEventListener('click', (e) => { if (!e.target.closest('[data-stop]')) openDrawer(r.id); });
+    tr.querySelector('.progSel').addEventListener('change', (e) => { setField(r, 'progress', e.target.value); toast(`${r.name} → ${e.target.value}`); render(); });
   });
 }
 
@@ -686,14 +808,26 @@ function allCreds() {
     ...db.records.flatMap((r) => (r.credentials || []).map((c) => ({ ...c, owner: r.name, rid: r.id, ref: c })))];
 }
 
-function credTable(list, r, showOwner = false) {
+// grouped = client logins: one heading per project, its logins listed underneath
+function credTable(list, r, showOwner = false, grouped = false) {
   if (!list.length) return '<p class="muted">None recorded.</p>';
-  return `<table class="credTable"><thead><tr>${showOwner ? '<th>Client</th>' : ''}<th>Service</th><th>Where it is stored (vault item)</th><th style="width:170px">Status</th><th></th></tr></thead><tbody>
-    ${list.map((c) => `<tr data-cid="${c.id}">${showOwner ? `<td>${c.rid ? `<a href="#" data-open="${c.rid}">${esc(c.owner)}</a>` : esc(c.owner)}</td>` : ''}
-      <td>${esc(c.label)}${c.priority === 'high' && c.status !== CRED_DONE ? ' <span class="pill AlmostDone">rotate first</span>' : ''}${c.note ? `<div class="cell-muted">${esc(c.note)}</div>` : ''}</td>
-      <td><input class="cVault" value="${esc(c.vaultItem || '')}" placeholder="e.g. Bitwarden › Clients › ${esc(c.owner || r?.name || '')}"></td>
-      <td><select class="cStatus">${CRED_STATUS.map((s) => `<option ${s === c.status ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
-      <td><button class="ghost danger cDel" title="Remove">✕</button></td></tr>`).join('')}</tbody></table>`;
+  const cols = (showOwner && !grouped ? 1 : 0) + 4;
+  const head = (c, i) => {
+    if (!grouped || (i > 0 && list[i - 1].rid === c.rid)) return '';
+    const mine = list.filter((x) => x.rid === c.rid), saved = mine.filter((x) => x.enc).length;
+    return `<tr class="cred-grp" data-grp="${c.rid}" data-q="${esc((c.owner + ' ' + mine.map((x) => x.label + ' ' + (x.login || '')).join(' ')).toLowerCase())}"><td colspan="${cols}"><div class="namecell">${avatar(c.owner)}<div><a href="#" data-open="${c.rid}"><b>${esc(c.owner)}</b></a>
+      <div class="cell-muted">${mine.length} login${mine.length === 1 ? '' : 's'} · ${saved} password${saved === 1 ? '' : 's'} saved</div></div></div></td></tr>`;
+  };
+  return `<table class="credTable ${grouped ? 'grouped' : ''}"><thead><tr>${showOwner && !grouped ? '<th>Client</th>' : ''}<th>Service</th><th>ID &amp; password</th><th style="width:170px">Status</th><th></th></tr></thead><tbody>
+    ${list.map((c, i) => `${head(c, i)}<tr data-cid="${c.id}" ${grouped ? `data-grp="${c.rid}"` : ''}>${showOwner && !grouped ? `<td class="c-owner">${c.rid ? `<a href="#" data-open="${c.rid}">${esc(c.owner)}</a>` : esc(c.owner)}</td>` : ''}
+      <td class="c-label">${esc(c.label)}${c.priority === 'high' && c.status !== CRED_DONE ? ' <span class="pill AlmostDone">rotate first</span>' : ''}${c.note ? `<div class="cell-muted">${esc(c.note)}</div>` : ''}</td>
+      <td class="c-pw" data-label="ID & password">${c.enc || c.login
+        ? `<div class="pw-id"><span class="pw-k">ID</span>${c.login ? `<span class="pw-login" title="${esc(c.login)}">${esc(c.login)}</span><button class="ghost icon idCopy" title="Copy ID">${COPY}</button>` : '<button class="linkish pwEdit">+ Add ID</button>'}</div>
+           <div class="pw"><span class="pw-k">PW</span>${c.enc ? `<code class="pw-val">••••••••••</code>
+            <button class="ghost icon pwEye" title="Show password">${EYE}</button><button class="ghost icon pwCopy" title="Copy password">${COPY}</button>` : '<button class="linkish pwEdit">+ Add password</button>'}<button class="ghost icon pwEdit" title="Edit ID or password">✎</button></div>`
+        : `<button class="pwAdd">+ Add ID &amp; password</button>`}${c.vaultItem ? `<div class="cell-muted">Also in: ${esc(c.vaultItem)}</div>` : ''}</td>
+      <td class="c-status" data-label="Status"><select class="cStatus">${CRED_STATUS.map((s) => `<option ${s === c.status ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+      <td class="c-del"><button class="ghost danger cDel" title="Remove">✕</button></td></tr>`).join('')}</tbody></table>`;
 }
 
 function bindCredTable(root, _list, r) {
@@ -701,7 +835,18 @@ function bindCredTable(root, _list, r) {
     const id = tr.dataset.cid;
     const find = () => allCreds().find((c) => c.id === id);
     const owner = (c) => (c.rid ? byId(c.rid) : c.ref);
-    tr.querySelector('.cVault').addEventListener('change', (e) => { const c = find().ref; if (!guard(e.target.value)) { e.target.value = c.vaultItem || ''; return; } c.vaultItem = e.target.value.trim(); if (c.vaultItem && c.status === 'Move to vault') c.status = 'In vault – rotate'; save(owner(find())); render(); });
+    const pwVal = tr.querySelector('.pw-val'), eye = tr.querySelector('.pwEye');
+    const reveal = (text) => {
+      pwVal.textContent = text; pwVal.classList.add('shown'); eye.innerHTML = EYE_OFF; eye.title = 'Hide password';
+      clearTimeout(tr.hideT); tr.hideT = setTimeout(() => hide(), 30000); // hides itself after 30 seconds
+    };
+    const hide = () => { if (!pwVal) return; pwVal.textContent = '••••••••••'; pwVal.classList.remove('shown'); eye.innerHTML = EYE; eye.title = 'Show password'; };
+    const plain = async () => { const pass = await unlockVault(); if (!pass) return null; try { return await decryptSecret(find().ref.enc, pass); } catch (e) { toast('Could not open this password with the current vault passphrase.', true); return null; } };
+    if (eye) eye.addEventListener('click', async () => { if (pwVal.classList.contains('shown')) return hide(); const p = await plain(); if (p != null) reveal(p); });
+    tr.querySelector('.pwCopy')?.addEventListener('click', async () => { const p = await plain(); if (p == null) return; try { await navigator.clipboard.writeText(p); toast('Password copied'); } catch (e) { reveal(p); toast('Could not copy — the password is shown instead', true); } });
+    tr.querySelectorAll('.pwEdit').forEach((b) => b.addEventListener('click', () => passwordDialog(find(), () => save(owner(find())))));
+    tr.querySelector('.idCopy')?.addEventListener('click', async () => { try { await navigator.clipboard.writeText(find().ref.login); toast('ID copied'); } catch (e) { toast('Could not copy', true); } });
+    tr.querySelector('.pwAdd')?.addEventListener('click', () => passwordDialog(find(), () => save(owner(find()))));
     tr.querySelector('.cStatus').addEventListener('change', (e) => { const c = find(); c.ref.status = e.target.value; save(owner(c)); render(); });
     tr.querySelector('.cDel').addEventListener('click', () => {
       const c = find(); if (!confirm(`Remove "${c.label}" from the checklist?`)) return;
@@ -712,20 +857,258 @@ function bindCredTable(root, _list, r) {
   });
 }
 
+const EYE = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.9 17.9A10.4 10.4 0 0 1 12 19c-6.4 0-10-7-10-7a18.4 18.4 0 0 1 5.1-5.9M9.9 5.2A9.6 9.6 0 0 1 12 5c6.4 0 10 7 10 7a18.5 18.5 0 0 1-2.2 3.2M14.1 14.1a3 3 0 1 1-4.2-4.2"/><path d="M2 2l20 20"/></svg>';
+const COPY = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+
+// Ask for the vault passphrase once per session. The first time, you choose it (typed twice).
+// After that, a passphrase is only accepted if it opens a password that is already saved,
+// so the two of you can never end up with two different passphrases.
+function unlockVault() {
+  if (vaultPass) { touchVault(); return Promise.resolve(vaultPass); }
+  const sample = allCreds().find((c) => c.enc);
+  return new Promise((resolve) => {
+    let done = false; const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    openModal(sample
+      ? `<h2>Unlock passwords</h2><p class="muted" style="margin:0 0 12px">Enter the vault passphrase your team uses. It stays in this tab only and locks again after 15 minutes, on sign-out, or when you close the tab.</p>
+         <div class="field"><label>Vault passphrase</label><input type="password" id="vpass" autocomplete="off"></div>`
+      : `<h2>Create the vault passphrase</h2><p class="muted" style="margin:0 0 12px">This is not a login password. It's one master passphrase for the tracker. Passwords are encrypted with this passphrase before they are saved, so nobody can read them without it — not even someone with access to the database. <b>Share it with your partner in person or by phone, not in chat or email.</b> If it's lost, saved passwords can't be recovered.</p>
+         <div class="field"><label>New vault passphrase (at least 10 characters)</label><input type="password" id="vpass" autocomplete="new-password"></div>
+         <div class="field"><label>Type it again</label><input type="password" id="vpass2" autocomplete="new-password"></div>`,
+    () => {
+      const p = $('#vpass').value;
+      if (!sample) {
+        if (p.length < 10) { toast('Use at least 10 characters', true); return false; }
+        if (p !== $('#vpass2').value) { toast("The two passphrases don't match", true); return false; }
+        vaultPass = p; touchVault(); $('#modal').hidden = true; syncLockBtn(); finish(p); return false;
+      }
+      $('#mOk').disabled = true; $('#mOk').textContent = 'Checking…';
+      decryptSecret(sample.enc, p).then(() => { vaultPass = p; touchVault(); $('#modal').hidden = true; syncLockBtn(); finish(p); })
+        .catch(() => { $('#mOk').disabled = false; $('#mOk').textContent = 'Unlock'; toast('Wrong vault passphrase', true); $('#vpass').select(); });
+      return false; // the modal closes itself once the passphrase checks out
+    }, sample ? 'Unlock' : 'Create passphrase');
+    $('#mCancel').addEventListener('click', () => finish(null));
+    setTimeout(() => $('#vpass')?.focus(), 50);
+  });
+}
+
+// One form: ID, password, and — only while the vault is locked — the team's vault passphrase underneath.
+async function passwordDialog(c, onSaved) {
+  const sample = allCreds().find((x) => x.enc), creating = !sample, locked = !vaultPass;
+  let current = '';
+  if (c.ref.enc && vaultPass) { try { current = await decryptSecret(c.ref.enc, vaultPass); } catch (e) {} }
+  const keepNote = c.ref.enc && locked;
+  openModal(`<h2>${c.ref.enc || c.ref.login ? 'Edit' : 'Add'} ID &amp; password</h2><p class="muted" style="margin:0 0 12px">${esc(c.owner)} · ${esc(c.label)}</p>
+    <div class="field"><label>ID — username, email or phone you log in with</label><input id="pwLogin" autocomplete="off" placeholder="e.g. foundly.official@gmail.com" value="${esc(c.ref.login || '')}"></div>
+    <div class="field"><label>Password for this ID</label><div class="pw-input"><input type="password" id="pwNew" autocomplete="off" value="${esc(current)}" placeholder="${keepNote ? 'Leave empty to keep the saved password' : 'Password, token or key'}"><button type="button" class="ghost icon" id="pwPeek" title="Show">${EYE}</button></div></div>
+    ${locked ? `<div class="vault-box"><div class="vault-h">🔒 Team vault passphrase <span>${creating ? 'first time only' : 'needed to encrypt the password'}</span></div>
+      <p>${creating
+        ? 'This is <b>not</b> the password above. It is one master passphrase you choose now; it locks every saved password so nobody can read them from the database. You\u2019ll type it once per session. Share it with your partner in person or by phone. If it is lost, saved passwords can\u2019t be recovered.'
+        : 'This is <b>not</b> the password above — it\u2019s the master passphrase your team chose for the tracker. You only enter it once per session.'}</p>
+      <div class="grid2"><div class="field ${creating ? '' : 'full'}"><label>${creating ? 'Choose a passphrase (10+ characters)' : 'Vault passphrase'}</label><input type="password" id="vpass" autocomplete="off"></div>
+      ${creating ? '<div class="field"><label>Type the passphrase again</label><input type="password" id="vpass2" autocomplete="off"></div>' : ''}</div></div>` : ''}
+    <p class="muted" style="font-size:12.5px;margin:6px 0 0">The ID is shown on the page; only the password is encrypted.${c.ref.enc && !locked ? ' Clear both fields and save to remove them.' : ''}</p>`, () => {
+    const login = $('#pwLogin').value.trim(), pw = $('#pwNew').value;
+    const keep = !pw && c.ref.enc && !vaultPass; // locked + empty password = keep the saved one
+    if (!login && (pw || keep)) { toast('Add the ID that goes with this password', true); $('#pwLogin').focus(); return false; }
+    if (!guard(login)) return false;
+    const finish = (enc) => {
+      c.ref.login = login || null;
+      if (enc) c.ref.enc = enc; else if (!keep) delete c.ref.enc;
+      if (enc && c.ref.status === 'Move to vault') c.ref.status = 'In vault – rotate';
+      onSaved(); $('#modal').hidden = true; render(); toast(enc ? 'ID and password saved (password encrypted)' : login ? 'ID saved' : 'Removed');
+    };
+    if (!pw) { finish(null); return false; }
+    const go = (pass) => { $('#mOk').disabled = true; $('#mOk').textContent = 'Encrypting…'; encryptSecret(pw, pass).then(finish); };
+    if (vaultPass) { touchVault(); go(vaultPass); return false; }
+    const vp = $('#vpass').value;
+    if (!vp) { toast('Enter the vault passphrase to save the password', true); $('#vpass').focus(); return false; }
+    if (creating) {
+      if (vp.length < 10) { toast('The vault passphrase needs at least 10 characters', true); return false; }
+      if (vp !== $('#vpass2').value) { toast("The two vault passphrases don't match", true); return false; }
+      if (vp === pw) { toast('Choose a vault passphrase that is different from this password', true); return false; }
+      vaultPass = vp; touchVault(); go(vp); return false;
+    }
+    $('#mOk').disabled = true; $('#mOk').textContent = 'Checking…';
+    decryptSecret(sample.enc, vp).then(() => { vaultPass = vp; touchVault(); go(vp); })
+      .catch(() => { $('#mOk').disabled = false; $('#mOk').textContent = 'Save'; toast('Wrong vault passphrase', true); $('#vpass').select(); });
+    return false;
+  }, 'Save');
+  $('#pwPeek').onclick = () => { const i = $('#pwNew'); const show = i.type === 'password'; i.type = show ? 'text' : 'password'; $('#pwPeek').innerHTML = show ? EYE_OFF : EYE; };
+  setTimeout(() => $(c.ref.login ? '#pwNew' : '#pwLogin')?.focus(), 50);
+}
+
+// ---------- import passwords from the Google Sheet export (.xlsx) ----------
+// Runs entirely in this browser: the file is read here, each password is encrypted here with the
+// vault passphrase, and only the encrypted result is saved. Nothing readable leaves this computer.
+async function readXlsx(file) {
+  const buf = new Uint8Array(await file.arrayBuffer()), dv = new DataView(buf.buffer);
+  let eocd = -1; for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error('This is not an .xlsx file');
+  const files = {}; let p = dv.getUint32(eocd + 16, true);
+  for (let n = dv.getUint16(eocd + 10, true); n--;) {
+    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
+    files[new TextDecoder().decode(buf.subarray(p + 46, p + 46 + nl))] = { method, csize, off };
+    p += 46 + nl + xl + cl;
+  }
+  const text = async (name) => {
+    const f = files[name]; if (!f) return null;
+    const start = f.off + 30 + dv.getUint16(f.off + 26, true) + dv.getUint16(f.off + 28, true), raw = buf.subarray(start, start + f.csize);
+    if (f.method === 0) return new TextDecoder().decode(raw);
+    return await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
+  };
+  const xml = async (name) => { const t = await text(name); return t && new DOMParser().parseFromString(t, 'application/xml'); };
+  const tAll = (el) => [...el.getElementsByTagName('t')].map((t) => t.textContent).join('');
+  const ss = await xml('xl/sharedStrings.xml'); const shared = ss ? [...ss.getElementsByTagName('si')].map(tAll) : [];
+  const wb = await xml('xl/workbook.xml'), rels = await xml('xl/_rels/workbook.xml.rels');
+  const target = {}; [...rels.getElementsByTagName('Relationship')].forEach((r) => (target[r.getAttribute('Id')] = r.getAttribute('Target')));
+  const sheets = {};
+  for (const sh of wb.getElementsByTagName('sheet')) {
+    const rid = sh.getAttribute('r:id') || sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+    let t = target[rid] || ''; t = t.startsWith('/') ? t.slice(1) : 'xl/' + t;
+    const doc = await xml(t); if (!doc) continue;
+    const rows = [];
+    for (const row of doc.getElementsByTagName('row')) {
+      const out = [];
+      for (const c of row.getElementsByTagName('c')) {
+        const col = c.getAttribute('r').replace(/\d+/g, '').split('').reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+        const type = c.getAttribute('t'), v = c.getElementsByTagName('v')[0]?.textContent;
+        out[col] = type === 's' ? shared[+v] : type === 'inlineStr' ? tAll(c) : v ?? null;
+      }
+      rows[+row.getAttribute('r') - 1] = out;
+    }
+    sheets[sh.getAttribute('name')] = rows;
+  }
+  return sheets;
+}
+
+// Same service names the original import used to build the checklist (tools/import_xlsx.py).
+const SERVICE_RULES = [
+  [/live api key|key secret|razorpay|rzp_/, 'Razorpay live API keys'], [/vercel/, 'Vercel token'], [/supabase token/, 'Supabase access token'],
+  [/supabase/, 'Supabase database'], [/shiprocket/, 'Shiprocket login'], [/seed_admin/, 'App admin (seed) login'], [/seed_checker/, 'App checker (seed) login'],
+  [/crm/, 'CRM admin login'], [/erp/, 'ERP admin login'], [/admin/, 'Admin panel login'], [/gmail|e-?mail|@/, 'Client email account'], [/https?:\/\//, null],
+];
+const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+// Split a lead's password cells into one block of text per service.
+function serviceBlocks(cells) {
+  const blocks = new Map(); let cur = null;
+  for (const cell of cells) {
+    if (cell == null || !String(cell).trim()) continue;
+    cur = null; // each cell starts fresh
+    for (const line of String(cell).split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const rule = SERVICE_RULES.find(([re]) => re.test(line.toLowerCase()));
+      if (rule && rule[1]) cur = rule[1];
+      const key = cur || 'Other login details';
+      blocks.set(key, (blocks.has(key) ? blocks.get(key) + '\n' : '') + line.trim());
+    }
+  }
+  return blocks;
+}
+
+function sheetSecrets(sheets) {
+  const found = []; // { owner, label, text, login?, sheet }
+  for (const name of ['Leads Confirmed nov', 'Leads Confirmed dec', 'Bulk Leads']) {
+    const rows = sheets[name] || []; const [a, b] = name === 'Bulk Leads' ? [7, 10] : [8, 12];
+    rows.forEach((row, i) => {
+      if (!row || i === 0 || !row[0] || !String(row[0]).trim()) return;
+      for (const [label, text] of serviceBlocks(row.slice(a, b))) found.push({ owner: String(row[0]).trim(), label, text, sheet: `${name} row ${i + 1}` });
+    });
+  }
+  // Credentials sheet: a heading row (name in column A only), then rows like "ID | value" and "Password | value".
+  let cur = null;
+  (sheets['Credentials'] || []).forEach((row, i) => {
+    const k = row && row[0] != null ? String(row[0]).trim() : '', v = row && row[1] != null ? String(row[1]).trim() : '';
+    if (k && !v && !['id', 'password'].includes(k.toLowerCase())) { cur = { owner: 'Foundly (company)', label: k, lines: [], login: null, sheet: `Credentials row ${i + 1}` }; found.push(cur); return; }
+    if (!cur || (!k && !v)) return;
+    if (k.toLowerCase() === 'id' && !cur.login) cur.login = v;
+    cur.lines.push(k ? `${k}: ${v}` : v);
+  });
+  found.forEach((f) => { if (f.lines) { f.text = f.lines.join('\n'); delete f.lines; } });
+  return found.filter((f) => f.text);
+}
+
+async function importPasswords(file) {
+  let sheets; try { sheets = await readXlsx(file); } catch (e) { toast('Could not read that file: ' + e.message, true); return; }
+  const found = sheetSecrets(sheets);
+  if (!found.length) { toast('No passwords found in that file — is it the Foundly sheet export?', true); return; }
+  const creds = allCreds();
+  const recFor = (owner) => db.records.find((r) => normKey(r.name) === normKey(owner)) || db.records.find((r) => normKey(r.name).startsWith(normKey(owner)));
+  const plan = found.map((f, i) => {
+    const target = f.owner === 'Foundly (company)'
+      ? creds.find((c) => !c.rid && normKey(c.label) === normKey(f.label))
+      : (() => { const r = recFor(f.owner); return r ? { rec: r, cred: (r.credentials || []).find((c) => c.label === f.label) } : null; })();
+    const rec = target && target.rec, cred = target && (target.cred !== undefined ? target.cred : target.ref);
+    const lines = f.text.split('\n').length;
+    return { i, ...f, rec, cred, lines, ok: !!(rec || cred), has: !!(cred && cred.enc) };
+  });
+  const ready = plan.filter((x) => x.ok);
+  const row = (x) => `<label class="imp-row ${x.ok ? '' : 'off'}"><input type="checkbox" data-i="${x.i}" ${x.ok && !x.has ? 'checked' : ''} ${x.ok ? '' : 'disabled'}>
+    <span class="imp-who"><b>${esc(x.rec ? x.rec.name : x.owner)}</b> · ${esc(x.label)}${x.cred ? '' : x.ok ? ' <span class="pill Contacted">new entry</span>' : ''}${x.has ? ' <span class="pill AlmostDone">replaces saved</span>' : ''}</span>
+    <span class="imp-meta">•••••• ${x.lines} line${x.lines === 1 ? '' : 's'}${x.ok ? '' : ' · client not found'}</span></label>`;
+  openModal(`<h2>Import passwords from Excel</h2>
+    <p class="muted" style="margin:0 0 10px">Found <b>${found.length}</b> saved logins in <b>${esc(file.name)}</b>. Each one is matched to its client and service below — values stay hidden. Everything is encrypted in this browser before it is saved.</p>
+    <div class="imp-list">${plan.map(row).join('')}</div>
+    <p class="muted" style="font-size:12.5px;margin:10px 0 0">${ready.length} matched. Lines from one service are kept together, so after importing, open each with the eye to check it.</p>`, () => {
+    const picked = [...document.querySelectorAll('.imp-list input:checked')].map((c) => plan[+c.dataset.i]);
+    if (!picked.length) { toast('Nothing selected', true); return false; }
+    $('#mOk').disabled = true; $('#mOk').textContent = 'Encrypting…';
+    (async () => {
+      const touched = new Set();
+      for (const x of picked) {
+        const enc = await encryptSecret(x.text, vaultPass);
+        let c = x.cred;
+        if (!c) { c = { id: uid(), label: x.label, vaultItem: '', status: 'Move to vault', rotate: true, priority: 'high', note: `Imported from the "${x.sheet.replace(/ row \d+$/, '')}" sheet.` }; x.rec.credentials = x.rec.credentials || []; x.rec.credentials.push(c); }
+        c.enc = enc; if (x.login && !c.login && !looksSecret(x.login)) c.login = x.login;
+        if (c.status === 'Move to vault') c.status = 'In vault – rotate';
+        touched.add(x.rec || c);
+      }
+      touched.forEach((o) => save(o));
+      $('#modal').hidden = true; render(); toast(`🔒 ${picked.length} passwords imported and encrypted`);
+    })().catch((e) => { toast('Import stopped: ' + e.message, true); $('#mOk').disabled = false; $('#mOk').textContent = 'Import'; });
+    return false;
+  }, `Import ${ready.filter((x) => !x.has).length}`);
+  $('.modal').classList.add('wide');
+  const sync = () => { $('#mOk').textContent = `Import ${document.querySelectorAll('.imp-list input:checked').length}`; };
+  document.querySelectorAll('.imp-list input').forEach((c) => c.addEventListener('change', sync));
+}
+
 function renderCredentials() {
   const all = allCreds();
   const todo = all.filter((c) => c.status !== CRED_DONE);
   const sort = (a, b) => (a.priority === 'high' ? 0 : 1) - (b.priority === 'high' ? 0 : 1) || a.owner.localeCompare(b.owner);
   $('#main').innerHTML = `
-    <h1>Credentials</h1><p class="sub">A checklist of every login the business holds — <b>where</b> each one lives, never the password itself.</p>
+    <div class="row"><div><h1>Credentials</h1><p class="sub">Every login the business holds. Passwords are saved encrypted. Click the eye to see one.</p></div><span class="spacer"></span>
+      <button class="primary" id="impPw">Import passwords from Excel</button><input type="file" id="impFile" accept=".xlsx" hidden></div>
     <div class="callout"><b>${todo.length} of ${all.length} logins still need securing</b>
       These were typed in plain text into the Google Sheet (client Gmail, Supabase, admin panels, Razorpay <i>live</i> keys, Vercel and Supabase tokens, and Foundly's own mail and Instagram).
       Anyone with access to that sheet, its version history, or a downloaded copy can see them. For each row: save it in your password manager → change the password / regenerate the key → mark “In vault & rotated”. Then delete the Passwords columns and the Credentials tab from the sheet and clear its version history (or make a fresh copy without them).</div>
-    <div class="callout info"><b>Why the tracker won't store passwords</b>
-      If you type something that looks like a password, token or API key into any field, it is refused and you are asked to put it in your password manager. Record the vault item's name instead, e.g. <i>Bitwarden › Clients › Client name › Supabase</i>.</div>
+    <div class="callout info"><div class="row" style="align-items:flex-start"><div style="flex:1"><b>Passwords are encrypted</b>
+      Click <span class="kw">+ Add ID &amp; password</span> to save a login, and the <span class="kw">eye</span> to see it. Each password is encrypted in your browser with the team's vault passphrase before it is saved, so the database only ever holds scrambled text. Other fields still refuse anything that looks like a password.</div>
+      <button id="lockVault" ${vaultPass ? '' : 'hidden'}>Lock passwords</button></div></div>
     <h2 style="--h:var(--c-violet)">Company accounts</h2>${credTable(all.filter((c) => !c.rid).sort(sort), null, true)}
-    <h2 style="--h:var(--c-pink)">Client logins</h2>${credTable(all.filter((c) => c.rid).sort(sort), null, true)}`;
+    <div class="row" style="margin-top:28px;margin-bottom:12px;align-items:center"><h2 style="--h:var(--c-pink);margin:0">Client logins <span class="muted" style="font-size:13px;font-weight:500">· by project</span></h2><span class="spacer"></span>
+      <label class="search"><input id="credSearch" type="search" placeholder="Search client, service or ID…" value="${esc(ui.credSearch || '')}" autocomplete="off"></label></div>
+    <p class="muted" id="credNone" hidden style="padding:18px;text-align:center">No client matches “<span></span>”.</p>${credTable(all.filter((c) => c.rid).sort((a, b) => a.owner.localeCompare(b.owner) || (a.rid < b.rid ? -1 : a.rid > b.rid ? 1 : 0) || sort(a, b)), null, true, true)}`;
   bindCredTable($('#main'));
+  $('#lockVault')?.addEventListener('click', () => { lockVault(); toast('Passwords locked'); });
+  // filter in place (no re-render) so typing never loses focus
+  const filterCreds = () => {
+    const q = (ui.credSearch || '').trim().toLowerCase(), words = q.split(/\s+/).filter(Boolean);
+    let shown = 0;
+    document.querySelectorAll('.credTable.grouped tr.cred-grp').forEach((g) => {
+      const hit = words.every((w) => g.dataset.q.includes(w)); if (hit) shown++;
+      document.querySelectorAll(`.credTable.grouped tr[data-grp="${g.dataset.grp}"]`).forEach((r) => (r.hidden = !hit));
+    });
+    const none = $('#credNone'); none.hidden = shown > 0; none.querySelector('span').textContent = ui.credSearch || '';
+    const t = document.querySelector('.credTable.grouped'); if (t) t.hidden = shown === 0;
+  };
+  $('#credSearch').addEventListener('input', (e) => { ui.credSearch = e.target.value; filterCreds(); });
+  $('#credSearch').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ui.credSearch = ''; filterCreds(); } });
+  filterCreds();
+  document.querySelectorAll('.cred-grp [data-open]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); openDrawer(a.dataset.open); }));
+  $('#impPw').addEventListener('click', async () => { if (await unlockVault()) $('#impFile').click(); });
+  $('#impFile').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importPasswords(f); });
 }
 
 // ---------- simple editable tables ----------
@@ -733,11 +1116,11 @@ function editableTable({ title, sub, key, cols, blank, footer }) {
   const rows = db[key];
   $('#main').innerHTML = `<div class="row"><div><h1>${title}</h1><p class="sub">${sub}</p></div><span class="spacer"></span><button class="primary" id="addRow">+ Add row</button></div>
     <table id="et"><thead><tr>${cols.map((c) => `<th class="${c.type === 'number' ? 'num' : ''}" style="${c.w ? 'width:' + c.w : ''}">${c.label}</th>`).join('')}<th style="width:30px"></th></tr></thead><tbody>
-    ${rows.map((row) => `<tr data-id="${row.id}" class="${row.done ? 'done' : ''}">${cols.map((c) => `<td>${
+    ${rows.map((row) => `<tr data-id="${row.id}" class="${row.done ? 'done' : ''}">${cols.map((c, ci) => `<td class="${ci === 0 ? 'c-first' : ''} ${c.type === 'checkbox' ? 'c-check' : ''}" data-label="${esc(c.label)}">${
       c.type === 'select' ? `<select data-k="${c.key}">${c.options.map((o) => `<option ${o === row[c.key] ? 'selected' : ''}>${o}</option>`).join('')}</select>`
       : c.type === 'checkbox' ? `<input type="checkbox" data-k="${c.key}" ${row[c.key] ? 'checked' : ''} style="width:auto">`
       : `<input data-k="${c.key}" type="${c.type || 'text'}" value="${esc(row[c.key] ?? '')}" ${c.type === 'number' ? 'style="text-align:right"' : ''}>`}</td>`).join('')}
-      <td><button class="ghost danger" data-del>✕</button></td></tr>`).join('')}</tbody>
+      <td class="c-del"><button class="ghost danger" data-del title="Delete row">✕</button></td></tr>`).join('')}</tbody>
     ${footer ? `<tfoot><tr>${footer(rows)}</tr></tfoot>` : ''}</table>`;
   $('#addRow').onclick = () => { addItem(key, { id: uid(), ...blank }); render(); setTimeout(() => { const i = $('#et tbody tr:last-child input'); if (i) i.focus(); }, 30); };
   $('#et').querySelectorAll('tr[data-id]').forEach((tr) => {
@@ -746,6 +1129,7 @@ function editableTable({ title, sub, key, cols, blank, footer }) {
       const c = cols.find((x) => x.key === el.dataset.k);
       let v = c.type === 'checkbox' ? el.checked : c.type === 'number' ? (el.value === '' ? null : Number(el.value)) : el.value.trim() || null;
       if (typeof v === 'string' && !guard(v)) { el.value = row[c.key] ?? ''; return; }
+      if (c.cap && typeof v === 'string') { v = capName(v); el.value = v; }
       row[c.key] = v; save(row); if (footer || c.type === 'checkbox') render();
     }));
     tr.querySelector('[data-del]').onclick = () => { if (confirm('Delete this row?')) { removeItem(key, row); render(); } };
@@ -754,7 +1138,7 @@ function editableTable({ title, sub, key, cols, blank, footer }) {
 const sumFoot = (cols, field) => (rows) => cols.map((c) => `<td class="num"><b>${c.key === field ? money(rows.reduce((s, r) => s + (c.activeOnly && !r.active ? 0 : +r[field] || 0), 0)) : ''}</b></td>`).join('') + '<td></td>';
 
 function renderRetainers() {
-  const cols = [{ key: 'client', label: 'Client' }, { key: 'service', label: 'Service (reels, ads, video…)' }, { key: 'amount', label: 'Per month (₹)', type: 'number', w: '150px', activeOnly: true }, { key: 'active', label: 'Active', type: 'checkbox', w: '70px' }];
+  const cols = [{ key: 'client', label: 'Client', cap: true }, { key: 'service', label: 'Service (reels, ads, video…)' }, { key: 'amount', label: 'Per month (₹)', type: 'number', w: '150px', activeOnly: true }, { key: 'active', label: 'Active', type: 'checkbox', w: '70px' }];
   editableTable({ title: 'Monthly retainers', sub: 'Recurring monthly work (from the “Monthly” sheet). Total counts active rows only.', key: 'retainers', cols, blank: { client: '', service: '', amount: null, active: true }, footer: sumFoot(cols, 'amount') });
 }
 function renderMarketing() {
@@ -769,6 +1153,234 @@ function renderExpenses() {
 function renderTodos() {
   const cols = [{ key: 'done', label: '✓', type: 'checkbox', w: '40px' }, { key: 'text', label: 'Task' }, { key: 'amount', label: 'Budget (₹)', type: 'number', w: '140px' }, { key: 'due', label: 'Due', type: 'date', w: '150px' }];
   editableTable({ title: 'To-do', sub: 'Business tasks and planned spend (from the “To Do” sheet).', key: 'todos', cols, blank: { text: '', amount: null, done: false, due: null }, footer: sumFoot(cols, 'amount') });
+}
+
+// ---------- Play Store apps: publish fee, weekly charge while live, transfer fee ----------
+const APP_STATUS = ['Building', 'In review', 'Live', 'Transferred', 'Stopped'];
+const APP_TONE = { Building: 'gray', 'In review': 'yellow', Live: 'green', Transferred: 'blue', Stopped: 'red' };
+const PAY_TYPES = ['Publish', 'Weekly', 'Transfer'];
+const PAY_TONE = { Publish: 'violet', Weekly: 'green', Transfer: 'blue' };
+const DAY = 86400000;
+const dOf = (s) => new Date(s + 'T00:00:00');
+const isoD = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const weekStartOf = (s) => { const d = dOf(s); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return isoD(d); }; // Monday
+const appPaid = (a, type) => (a.payments || []).filter((p) => !type || p.type === type).reduce((s, p) => s + (+p.amount || 0), 0);
+// Weekly charge runs from "weekly from" until it stops (transfer date, stop date, or today). Every started week counts.
+function appWeeks(a) {
+  if (!+a.weeklyFee || !a.weeklyStart) return 0;
+  const end = a.weeklyEnd || (a.status === 'Transferred' && a.transferDate) || today();
+  if (end < a.weeklyStart) return 0;
+  return Math.floor((dOf(end) - dOf(a.weeklyStart)) / DAY / 7) + 1;
+}
+function appDue(a) {
+  const publish = Math.max(0, (+a.publishFee || 0) - appPaid(a, 'Publish'));
+  const weekly = Math.max(0, appWeeks(a) * (+a.weeklyFee || 0) - appPaid(a, 'Weekly'));
+  const transfer = a.status === 'Transferred' ? Math.max(0, (+a.transferFee || 0) - appPaid(a, 'Transfer')) : 0;
+  return { publish, weekly, transfer, total: publish + weekly + transfer };
+}
+const chargingWeekly = (a) => a.status === 'Live' && +a.weeklyFee > 0 && !a.weeklyEnd;
+
+function renderApps() {
+  const apps = db.apps;
+  const pays = apps.flatMap((a) => (a.payments || []).map((p) => ({ ...p, app: a })));
+  const live = apps.filter(chargingWeekly);
+  const weeklyIncome = live.reduce((s, a) => s + (+a.weeklyFee || 0), 0);
+  const wk = weekStartOf(today()), mo = thisMonth();
+  const inWeek = pays.filter((p) => p.date && weekStartOf(p.date) === wk).reduce((s, p) => s + (+p.amount || 0), 0);
+  const inMonth = pays.filter((p) => (p.date || '').slice(0, 7) === mo).reduce((s, p) => s + (+p.amount || 0), 0);
+  const due = apps.reduce((s, a) => s + appDue(a).total, 0);
+  const transferPending = apps.filter((a) => a.status !== 'Transferred' && a.status !== 'Stopped').reduce((s, a) => s + Math.max(0, (+a.transferFee || 0) - appPaid(a, 'Transfer')), 0);
+
+  // received per week / per month, split by charge type
+  const per = ui.appsPer || 'week';
+  let buckets;
+  if (per === 'week') { buckets = []; for (let i = 7; i >= 0; i--) { const d = dOf(wk); d.setDate(d.getDate() - i * 7); buckets.push(isoD(d)); } }
+  else { buckets = []; for (let i = 11; i >= 0; i--) buckets.push(addMonths(mo, -i)); const first = pays.map((p) => (p.date || '').slice(0, 7)).filter(Boolean).sort()[0]; if (first) buckets = buckets.filter((m) => m >= first || m >= addMonths(mo, -2)); }
+  const keyOf = (p) => (per === 'week' ? weekStartOf(p.date) : p.date.slice(0, 7));
+  const rows = buckets.map((b) => { const ps = pays.filter((p) => p.date && keyOf(p) === b); const by = Object.fromEntries(PAY_TYPES.map((t) => [t, ps.filter((p) => p.type === t).reduce((s, p) => s + (+p.amount || 0), 0)])); return { b, by, total: PAY_TYPES.reduce((s, t) => s + by[t], 0) }; });
+  const maxT = Math.max(1, ...rows.map((r) => r.total));
+  const label = (b) => (per === 'week' ? (b === wk ? 'This week' : `Week of ${new Date(b).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}`) : b === mo ? 'This month' : monthLabel(b));
+
+  $('#main').innerHTML = `
+    <div class="row"><div><h1>Play Store apps</h1><p class="sub">Apps you publish for clients: the one-time publish fee, the weekly charge while the app is live, and the transfer fee.</p></div>
+      <span class="spacer"></span><button class="primary" id="addApp">+ Add app</button></div>
+    <div class="cards">
+      ${stat('Live apps (weekly)', live.length, apps.length + ' apps in total', { tone: 'green', icon: 'rocket' })}
+      ${stat('Weekly income', weeklyIncome, 'from live apps, every week', { tone: 'aqua', icon: 'repeat', fmt: 'money' })}
+      ${stat('Monthly estimate', Math.round((weeklyIncome * 52) / 12), 'weekly × 4.3 weeks', { tone: 'violet', icon: 'chart', fmt: 'money' })}
+      ${stat('Received this week', inWeek, 'Mon to Sun', { tone: 'blue', icon: 'wallet', fmt: 'money' })}
+      ${stat('Received this month', inMonth, monthLabel(mo), { tone: 'pink', icon: 'wallet', fmt: 'money' })}
+      ${stat('To collect now', due, 'publish, weekly and transfer dues', { tone: 'orange', icon: 'bell', fmt: 'money' })}
+      ${stat('Transfer fees ahead', transferPending, 'when apps are transferred', { tone: 'yellow', icon: 'trophy', fmt: 'money' })}
+    </div>
+    <div class="row" style="margin:28px 0 12px"><h2 style="--h:var(--c-green);margin:0">Money received</h2><span class="spacer"></span>
+      <div class="seg" id="appsPer"><button data-p="week" class="${per === 'week' ? 'on' : ''}">Weekly</button><button data-p="month" class="${per === 'month' ? 'on' : ''}">Monthly</button></div></div>
+    <table id="appsPeriods"><thead><tr><th>${per === 'week' ? 'Week' : 'Month'}</th>${PAY_TYPES.map((t) => `<th class="num">${t}</th>`).join('')}<th class="num">Total</th><th style="width:30%"></th></tr></thead><tbody>
+      ${rows.slice().reverse().map((r) => `<tr><td><b>${label(r.b)}</b></td>${PAY_TYPES.map((t) => `<td class="num ${r.by[t] ? '' : 'muted'}">${r.by[t] ? money(r.by[t]) : '—'}</td>`).join('')}<td class="num"><b>${money(r.total)}</b></td>
+        <td><div class="pbar" data-tip="<b>${label(r.b)}</b><br>${PAY_TYPES.map((t) => `${t}: ${money(r.by[t])}`).join('<br>')}">${PAY_TYPES.map((t) => (r.by[t] ? `<i style="width:${(r.by[t] / maxT) * 100}%;background:var(--c-${PAY_TONE[t]})"></i>` : '')).join('')}</div></td></tr>`).join('')}</tbody></table>
+    <div class="legend">${PAY_TYPES.map((t) => `<span style="--c:var(--c-${PAY_TONE[t]})">${t}</span>`).join('')}</div>
+    <h2 style="--h:var(--c-violet)">Apps</h2>
+    ${apps.length ? appTable(apps) : '<div class="empty"><span class="big">📱</span>No apps yet. Use “+ Add app” for each app you publish on the Play Store.</div>'}`;
+
+  $('#addApp').onclick = () => appDialog();
+  $('#appsPer').querySelectorAll('[data-p]').forEach((b) => (b.onclick = () => { ui.appsPer = b.dataset.p; $('#main').classList.add('no-anim'); renderApps(); bindTips($('#main')); }));
+  const t = $('#appTable'); if (!t) return;
+  t.querySelectorAll('tbody tr').forEach((tr) => {
+    const a = db.apps.find((x) => x.id === tr.dataset.id);
+    tr.addEventListener('click', (e) => { if (!e.target.closest('[data-stop]')) appDialog(a); });
+    tr.querySelector('.appStatus').addEventListener('change', (e) => setAppStatus(a, e.target.value));
+    tr.querySelector('.payBtn').onclick = () => payDialog(a);
+    const w = tr.querySelector('.weekBtn'); if (w) w.onclick = () => { addAppPayment(a, { type: 'Weekly', amount: +a.weeklyFee, date: today(), note: null }); toast(`${a.app}: ${money(a.weeklyFee)} weekly payment recorded`); };
+  });
+}
+
+function appTable(apps) {
+  const order = (a) => ['Live', 'In review', 'Building', 'Transferred', 'Stopped'].indexOf(a.status);
+  // grouped by client (A→Z, apps without a client last); inside a client: live first, then by app name
+  const ck = (a) => (a.client || '').trim().toLowerCase() || '\uffff';
+  const list = [...apps].sort((a, b) => ck(a).localeCompare(ck(b)) || order(a) - order(b) || (a.app || '').localeCompare(b.app || ''));
+  const count = {}; list.forEach((a) => (count[ck(a)] = (count[ck(a)] || 0) + 1));
+  return `<div class="hscroll"><table id="appTable"><thead><tr><th>Client</th><th>App</th><th style="width:140px">Status</th><th class="num">Publish fee</th><th class="num">Weekly</th><th class="num">Transfer fee</th><th class="num">Received</th><th class="num">To collect</th><th></th></tr></thead><tbody>
+    ${list.map((a, i) => { const d = appDue(a), wks = appWeeks(a), first = i === 0 || ck(list[i - 1]) !== ck(a), n = count[ck(a)];
+      const feeCell = (fee, dueAmt, label, pending) => (+fee ? `<b>${money(fee)}</b><div class="cell-muted ${dueAmt ? 'money-neg' : pending ? '' : 'money-pos'}">${dueAmt ? money(dueAmt) + ' due' : pending ? 'on transfer' : '✓ paid'}</div>` : '<span class="muted">—</span>');
+      return `<tr class="click ${first ? 'grp-start' : 'grp-cont'}" data-id="${a.id}">
+        <td class="c-client"><div class="namecell">${a.client ? avatar(a.client) : '<span class="avatar" style="background:var(--c-gray)">?</span>'}<div><b>${esc(a.client || 'No client')}</b><div class="cell-muted">${n} app${n === 1 ? '' : 's'}</div></div></div></td>
+        <td class="c-name"><b>${esc(a.app)}</b>${a.liveDate ? `<div class="cell-muted">live ${when(a.liveDate)}</div>` : ''}</td>
+        <td class="c-stage" data-stop><select class="stageSel appStatus tone-${APP_TONE[a.status] || 'gray'}">${APP_STATUS.map((s) => `<option ${s === a.status ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+        <td class="num c-pub" data-label="Publish">${feeCell(a.publishFee, d.publish, 'Publish')}</td>
+        <td class="num c-week" data-label="Weekly">${+a.weeklyFee ? `<b>${money(a.weeklyFee)}</b>/wk<div class="cell-muted ${d.weekly ? 'money-neg' : ''}">${wks} wk${wks === 1 ? '' : 's'}${d.weekly ? ' · ' + money(d.weekly) + ' due' : wks ? ' · paid up' : ''}</div>` : '<span class="muted">—</span>'}</td>
+        <td class="num c-tr" data-label="Transfer">${feeCell(a.transferFee, d.transfer, 'Transfer', a.status !== 'Transferred')}</td>
+        <td class="num money-pos c-rec" data-label="Received"><b>${money(appPaid(a))}</b></td>
+        <td class="num c-due" data-label="To collect"><b class="${d.total ? 'money-neg' : 'money-pos'}">${d.total ? money(d.total) : 'Nothing'}</b></td>
+        <td class="c-move" data-stop style="white-space:nowrap"><div><button class="primary payBtn">+ Payment</button>${chargingWeekly(a) ? `<button class="weekBtn" title="Record this week's ${money(a.weeklyFee)}">+ Week</button>` : ''}</div></td></tr>`; }).join('')}
+    </tbody></table></div>`;
+}
+
+function setAppStatus(a, s) {
+  const prev = a.status; a.status = s;
+  if (s === 'Live' && !a.liveDate) a.liveDate = today();
+  if (s === 'Live' && !a.weeklyStart) a.weeklyStart = a.liveDate || today();
+  if (s === 'Transferred' && !a.transferDate) a.transferDate = today();
+  if (s === 'Stopped' && !a.weeklyEnd) a.weeklyEnd = today();
+  (a.history = a.history || []).push({ at: nowIso(), by: meName(), type: 'status', from: prev, to: s });
+  save(a); toast(`${a.app} → ${s}`); render();
+}
+function addAppPayment(a, p) {
+  (a.payments = a.payments || []).push({ id: uid(), ...p });
+  (a.history = a.history || []).push({ at: nowIso(), by: meName(), type: 'payment', amount: p.amount, note: p.type });
+  save(a); render();
+}
+
+function payDialog(a) {
+  const d = appDue(a);
+  const guess = d.publish ? 'Publish' : d.transfer ? 'Transfer' : 'Weekly';
+  const amt = { Publish: d.publish || a.publishFee, Weekly: a.weeklyFee, Transfer: d.transfer || a.transferFee };
+  openModal(`<h2>Payment for ${esc(a.app)}</h2>
+    <div class="chips" id="payType" style="margin-bottom:12px">${PAY_TYPES.map((t) => `<span class="chip tone-${PAY_TONE[t]} ${t === guess ? 'on' : ''}" data-t="${t}">${t}</span>`).join('')}</div>
+    <div class="grid2"><div class="field"><label>Amount (₹)</label><input type="number" id="payAmt" value="${+amt[guess] || ''}"></div>
+    <div class="field"><label>Date received</label><input type="date" id="payDate" value="${today()}"></div>
+    <div class="field full"><label>Note (optional)</label><input id="payNote" placeholder="e.g. UPI, week 3"></div></div>`, () => {
+    const type = $('#payType .chip.on').dataset.t, amount = Number($('#payAmt').value), note = $('#payNote').value.trim();
+    if (!amount) { toast('Enter an amount', true); return false; }
+    if (!guard(note)) return false;
+    addAppPayment(a, { type, amount, date: $('#payDate').value || today(), note: note || null });
+    toast(`${money(amount)} ${type.toLowerCase()} payment recorded`);
+  }, 'Save payment');
+  $('#payType').querySelectorAll('.chip').forEach((c) => (c.onclick = () => { $('#payType').querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x === c)); $('#payAmt').value = +amt[c.dataset.t] || ''; }));
+}
+
+// Client names to pick from: clients that already have apps first, then project and retainer clients.
+function clientOptions() {
+  const map = new Map();
+  const add = (name, hint) => { const n = (name || '').trim(); if (!n) return; const k = n.toLowerCase(); if (!map.has(k)) map.set(k, { name: n, apps: 0, hint }); return map.get(k); };
+  db.apps.forEach((a) => { const o = add(a.client, ''); if (o) o.apps++; });
+  db.records.filter(isProject).forEach((r) => add(r.name, 'project'));
+  db.retainers.forEach((r) => add(r.client, 'retainer'));
+  return [...map.values()].sort((x, y) => (y.apps > 0) - (x.apps > 0) || y.apps - x.apps || x.name.localeCompare(y.name));
+}
+// A text box with a dropdown of clients. The first row is always "+ Add a new client"; below it, existing clients.
+// Type to filter; arrows + Enter or a click to pick. Typing a name that doesn't exist offers "+ Add “Name” as a new client".
+function clientCombo(input, list) {
+  let hi = -1, rows = [];
+  const basePh = input.placeholder;
+  const draw = () => {
+    const raw = input.value.trim(), q = raw.toLowerCase();
+    const matches = clientOptions().filter((c) => !q || c.name.toLowerCase().includes(q));
+    const exact = matches.some((c) => c.name.toLowerCase() === q);
+    rows = [...(!exact ? [{ add: true, name: q ? capName(raw) : '' }] : []), ...matches];
+    list.innerHTML = rows.map((c, i) => (c.add
+      ? `<div class="combo-opt combo-add ${i === hi ? 'hi' : ''}" data-i="${i}"><span class="plus">+</span><span>${c.name ? `Add “<b>${esc(c.name)}</b>” as a new client` : 'Add a new client'}</span></div>`
+      : `<div class="combo-opt ${i === hi ? 'hi' : ''}" data-i="${i}">${avatar(c.name)}<span>${esc(c.name)}</span><small>${c.apps ? c.apps + ' app' + (c.apps === 1 ? '' : 's') : c.hint}</small></div>`)).join('')
+      + (matches.length || q ? '' : '<div class="combo-new">No clients yet</div>');
+    if (rows[0] && rows[0].add && rows.length > 1) list.children[0].insertAdjacentHTML('afterend', '<div class="combo-label">Existing clients</div>');
+    list.hidden = false;
+  };
+  const pick = (i) => {
+    const c = rows[i]; if (!c) return;
+    if (c.add && !c.name) { // start typing a brand-new client
+      input.value = ''; input.placeholder = 'Type the new client’s name'; list.hidden = true; hi = -1; input.focus(); return;
+    }
+    input.value = c.name; input.placeholder = basePh; list.hidden = true; hi = -1;
+    if (c.add) toast(`${c.name} will be added as a new client when you save`);
+  };
+  input.addEventListener('focus', () => { if (input.placeholder !== basePh && !input.value) return; hi = -1; draw(); });
+  // while typing: highlight the exact match, else the first close match, else the "add new" row
+  input.addEventListener('input', () => {
+    const q = input.value.trim().toLowerCase(); hi = -1; draw();
+    if (q) { const ex = rows.findIndex((c) => !c.add && c.name.toLowerCase() === q), first = rows.findIndex((c) => !c.add); hi = ex >= 0 ? ex : first >= 0 ? first : 0; draw(); }
+  });
+  input.addEventListener('blur', () => setTimeout(() => (list.hidden = true), 120));
+  input.nextElementSibling.addEventListener('mousedown', (e) => { e.preventDefault(); if (list.hidden) { input.placeholder = basePh; input.focus(); hi = -1; draw(); } else list.hidden = true; });
+  list.addEventListener('mousedown', (e) => { const o = e.target.closest('[data-i]'); if (o) { e.preventDefault(); pick(+o.dataset.i); } });
+  // capture on the dialog so Enter picks a client instead of submitting the form
+  input.closest('.modal').addEventListener('keydown', (e) => {
+    if (e.target !== input || list.hidden) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); hi = Math.max(0, Math.min(rows.length - 1, hi + (e.key === 'ArrowDown' ? 1 : -1))); draw(); list.querySelector('.hi')?.scrollIntoView({ block: 'nearest' }); }
+    else if (e.key === 'Enter' && hi >= 0 && rows[hi]) { e.preventDefault(); e.stopImmediatePropagation(); pick(hi); }
+    else if (e.key === 'Escape') { e.stopImmediatePropagation(); list.hidden = true; }
+  }, true);
+}
+
+function appDialog(a) {
+  const isNew = !a;
+  const v = a || { status: 'Building', publishFee: null, weeklyFee: null, transferFee: null };
+  const f = (k, label, type = 'text', extra = '') => `<div class="field ${extra}"><label>${label}</label><input id="ap_${k}" type="${type}" value="${esc(v[k] ?? '')}"></div>`;
+  openModal(`<h2>${isNew ? 'Add a Play Store app' : esc(a.app)}</h2>
+    <div class="grid2">${f('app', 'App name')}
+      <div class="field combo"><label>Client</label><input id="ap_client" value="${esc(v.client ?? '')}" autocomplete="off" placeholder="Pick a client or type a new one"><button type="button" class="combo-btn" tabindex="-1" aria-label="Show clients"></button><div class="combo-list" id="ap_clientList" hidden></div></div>
+      <div class="field"><label>Status</label><select id="ap_status">${APP_STATUS.map((s) => `<option ${s === v.status ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+      ${f('liveDate', 'Went live on', 'date')}
+      ${f('publishFee', 'Publish fee (₹, one time)', 'number')}${f('weeklyFee', 'Weekly charge (₹ per week)', 'number')}
+      ${f('weeklyStart', 'Weekly charge from', 'date')}${f('weeklyEnd', 'Weekly charge stopped on', 'date')}
+      ${f('transferFee', 'Transfer fee (₹)', 'number')}${f('transferDate', 'Transferred on', 'date')}
+      <div class="field full"><label>Notes</label><textarea id="ap_notes" rows="2">${esc(v.notes || '')}</textarea></div></div>
+    ${!isNew && (a.payments || []).length ? `<h3>Payments</h3><div class="paylist">${[...a.payments].sort((x, y) => (y.date || '').localeCompare(x.date || '')).map((p) => `<div class="payrow"><span class="pill tone-${PAY_TONE[p.type]}">${p.type}</span><span>${p.date ? when(p.date) : ''}</span><span class="cell-muted">${esc(p.note || '')}</span><b>${money(p.amount)}</b><button class="ghost danger" data-delpay="${p.id}" title="Remove payment">✕</button></div>`).join('')}</div>` : ''}
+    ${!isNew ? `<details><summary>More</summary><button class="danger" id="ap_delete">Delete this app</button></details>` : ''}`, () => {
+    const val = (k) => $('#ap_' + k).value.trim();
+    const num = (k) => (val(k) === '' ? null : Number(val(k)));
+    if (!val('app')) { toast('Enter the app name', true); return false; }
+    if (![val('app'), val('client'), val('notes')].every(guard)) return false;
+    const o = a || { id: uid(), payments: [], history: [], createdAt: nowIso() };
+    const prev = o.status;
+    const typed = capName(val('client')), known = clientOptions().find((c) => c.name.toLowerCase() === (typed || '').toLowerCase());
+    Object.assign(o, { app: capName(val('app')), client: (known ? known.name : typed) || null, status: $('#ap_status').value, liveDate: val('liveDate') || null,
+      publishFee: num('publishFee'), weeklyFee: num('weeklyFee'), weeklyStart: val('weeklyStart') || null, weeklyEnd: val('weeklyEnd') || null,
+      transferFee: num('transferFee'), transferDate: val('transferDate') || null, notes: val('notes') || null });
+    if (o.status === 'Live' && !o.liveDate) o.liveDate = today();
+    if (o.weeklyFee && !o.weeklyStart && o.liveDate) o.weeklyStart = o.liveDate;
+    if (o.status === 'Transferred' && !o.transferDate) o.transferDate = today();
+    if (isNew) { o.history.push({ at: nowIso(), by: meName(), type: 'created', note: 'App added' }); addItem('apps', o); toast(`${o.app} added`); }
+    else { if (prev !== o.status) o.history.push({ at: nowIso(), by: meName(), type: 'status', from: prev, to: o.status }); save(o); }
+  }, isNew ? 'Add app' : 'Save');
+  const m = $('#modal');
+  m.querySelector('.modal').classList.add('wide');
+  clientCombo($('#ap_client'), $('#ap_clientList'));
+  m.querySelectorAll('[data-delpay]').forEach((b) => (b.onclick = () => {
+    const p = a.payments.find((x) => x.id === b.dataset.delpay);
+    if (!confirm(`Remove the ${money(p.amount)} ${p.type.toLowerCase()} payment?`)) return;
+    a.payments = a.payments.filter((x) => x !== p); save(a); render(); appDialog(a);
+  }));
+  if ($('#ap_delete')) $('#ap_delete').onclick = () => { if (confirm(`Delete ${a.app} and all its payments? This can't be undone — consider “Download backup” first.`)) { removeItem('apps', a); m.hidden = true; render(); } };
 }
 
 // ---------- modal ----------
@@ -819,7 +1431,7 @@ async function start(session) {
   const { data: allowed, error } = await sb.rpc('am_i_allowed');
   if (error || !allowed) { loginNotice = `${esc(me)} is not on the team list. Ask the owner to add it in Supabase (allowed_users).`; started = false; await sb.auth.signOut(); return; }
   $('#login').hidden = true; $('#app').hidden = false;
-  $('#who').textContent = me; $('#meAvatar').outerHTML = avatar(meName()).replace('class="avatar"', 'class="avatar" id="meAvatar"');
+  $('#who').textContent = me; $('#mAvatar').innerHTML = avatar(meName()); $('#meAvatar').outerHTML = avatar(meName()).replace('class="avatar"', 'class="avatar" id="meAvatar"');
   setSaveState('Loading…');
   try {
     await loadAll();
@@ -832,7 +1444,7 @@ async function start(session) {
   render();
 }
 
-$('#signOut').onclick = async () => { if (dirty.size) await flush(); await sb.auth.signOut(); };
+$('#signOut').onclick = async () => { lockVault(); if (dirty.size) await flush(); await sb.auth.signOut(); };
 $('#backup').onclick = downloadBackup;
 $('#themeBtn').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
 document.addEventListener('keydown', (e) => {
