@@ -280,6 +280,99 @@ function downloadBackup() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+// ---------- Excel export (.xlsx, written in the browser — no library) ----------
+// One readable sheet per section. Credentials list IDs only, never passwords.
+const crcTable = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = (b) => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+function zipStore(files) { // files: [{ name, text }] → Blob (stored, no compression)
+  const enc = new TextEncoder(), parts = [], central = []; let off = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), data = enc.encode(f.text), crc = crc32(data);
+    const h = new DataView(new ArrayBuffer(30));
+    [[0, 0x04034b50, 4], [4, 20, 2], [6, 0x0800, 2], [8, 0, 2], [10, 0, 2], [12, 0x21, 2], [14, crc, 4], [18, data.length, 4], [22, data.length, 4], [26, name.length, 2], [28, 0, 2]]
+      .forEach(([o, v, n]) => (n === 4 ? h.setUint32(o, v, true) : h.setUint16(o, v, true)));
+    parts.push(h, name, data);
+    const c = new DataView(new ArrayBuffer(46));
+    [[0, 0x02014b50, 4], [4, 20, 2], [6, 20, 2], [8, 0x0800, 2], [10, 0, 2], [12, 0, 2], [14, 0x21, 2], [16, crc, 4], [20, data.length, 4], [24, data.length, 4], [28, name.length, 2], [30, 0, 2], [32, 0, 2], [34, 0, 2], [36, 0, 2], [38, 0, 4], [42, off, 4]]
+      .forEach(([o, v, n]) => (n === 4 ? c.setUint32(o, v, true) : c.setUint16(o, v, true)));
+    central.push(c, name);
+    off += 30 + name.length + data.length;
+  }
+  const size = central.reduce((n, x) => n + x.byteLength, 0), e = new DataView(new ArrayBuffer(22));
+  [[0, 0x06054b50, 4], [8, files.length, 2], [10, files.length, 2], [12, size, 4], [16, off, 4]].forEach(([o, v, n]) => (n === 4 ? e.setUint32(o, v, true) : e.setUint16(o, v, true)));
+  return new Blob([...parts, ...central, e], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+const xesc = (v) => String(v).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const colName = (i) => { let s = ''; for (i++; i; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + ((i - 1) % 26)) + s; return s; };
+const isoSerial = (d) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || ''); return m ? (Date.UTC(+m[1], m[2] - 1, +m[3]) - Date.UTC(1899, 11, 30)) / 86400000 : null; };
+// cols: [{ h: header, t: 'text' | 'money' | 'date' | 'num', w: width }]
+function sheetXml(cols, rows) {
+  const cell = (v, c, r, ci) => {
+    const ref = colName(ci) + r;
+    if (v == null || v === '') return '';
+    if (c.t === 'date') { const n = isoSerial(v); if (n != null) return `<c r="${ref}" s="3"><v>${n}</v></c>`; }
+    if ((c.t === 'money' || c.t === 'num') && Number.isFinite(+v)) return `<c r="${ref}" s="${c.t === 'money' ? 2 : 0}"><v>${+v}</v></c>`;
+    return `<c r="${ref}" t="inlineStr" s="4"><is><t xml:space="preserve">${xesc(v)}</t></is></c>`;
+  };
+  const head = `<row r="1">${cols.map((c, i) => `<c r="${colName(i)}1" t="inlineStr" s="1"><is><t>${xesc(c.h)}</t></is></c>`).join('')}</row>`;
+  const body = rows.map((row, ri) => `<row r="${ri + 2}">${row.map((v, ci) => cell(v, cols[ci], ri + 2, ci)).join('')}</row>`).join('');
+  const last = colName(cols.length - 1) + Math.max(1, rows.length + 1);
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
+<cols>${cols.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${c.w || 16}" customWidth="1"/>`).join('')}</cols>
+<sheetData>${head}${body}</sheetData>${rows.length ? `<autoFilter ref="A1:${last}"/>` : ''}</worksheet>`;
+}
+function buildWorkbook(sheets) { // sheets: [{ name, cols, rows }]
+  const ct = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>`;
+  const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+  const wb = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((sh, i) => `<sheet name="${xesc(sh.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`;
+  const wbRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="2"><numFmt numFmtId="164" formatCode="&quot;₹&quot;#,##0"/><numFmt numFmtId="165" formatCode="dd mmm yyyy"/></numFmts>
+<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>
+<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF20221E"/></patternFill></fill></fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+  return zipStore([{ name: '[Content_Types].xml', text: ct }, { name: '_rels/.rels', text: rels }, { name: 'xl/workbook.xml', text: wb }, { name: 'xl/_rels/workbook.xml.rels', text: wbRels }, { name: 'xl/styles.xml', text: styles },
+    ...sheets.map((sh, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, text: sheetXml(sh.cols, sh.rows) }))]);
+}
+function trackerSheets() {
+  const paidOf = (r) => (r.payments || []).reduce((n, p) => n + (+p.amount || 0), 0);
+  const byMonth = (a, b) => (b.month || '').localeCompare(a.month || '') || (a.name || '').localeCompare(b.name || '');
+  const recs = [...db.records].sort(byMonth), projects = recs.filter(isProject);
+  const apps = [...db.apps].sort((a, b) => (a.client || '').localeCompare(b.client || '') || (a.app || '').localeCompare(b.app || ''));
+  const yes = (b) => (b ? 'Yes' : 'No');
+  return [
+    { name: 'Leads', cols: [{ h: 'Month', w: 11 }, { h: 'Lead', w: 30 }, { h: 'Stage', w: 13 }, { h: 'Phone', w: 15 }, { h: 'Email', w: 28 }, { h: 'Requirement', w: 30 }, { h: 'Source', w: 16 }, { h: 'Deal', t: 'money', w: 12 }, { h: 'Next step', w: 30 }, { h: 'Follow-up', t: 'date', w: 13 }, { h: 'Last note', w: 40 }],
+      rows: recs.map((r) => [monthLabel(r.month), r.name, r.stage, r.phone, r.email, r.requirement, r.source, r.dealAmount, r.nextStep, r.followUp, (r.notes || []).slice(-1)[0]?.text]) },
+    { name: 'Projects', cols: [{ h: 'Month', w: 11 }, { h: 'Project', w: 30 }, { h: 'Progress', w: 14 }, { h: 'Deal', t: 'money', w: 12 }, { h: 'Collected', t: 'money', w: 12 }, { h: 'Outstanding', t: 'money', w: 12 }, { h: 'Phone', w: 15 }, { h: 'Email', w: 28 }],
+      rows: projects.map((r) => [monthLabel(r.month), r.name, r.progress, r.dealAmount, paidOf(r), Math.max(0, (+r.dealAmount || 0) - paidOf(r)), r.phone, r.email]) },
+    { name: 'Project payments', cols: [{ h: 'Project', w: 30 }, { h: 'Date', t: 'date', w: 13 }, { h: 'Amount', t: 'money', w: 12 }, { h: 'Note', w: 40 }],
+      rows: projects.flatMap((r) => (r.payments || []).map((p) => [r.name, p.date, p.amount, p.note])) },
+    { name: 'Play Store apps', cols: [{ h: 'Client', w: 24 }, { h: 'App', w: 28 }, { h: 'Status', w: 12 }, { h: 'Live date', t: 'date', w: 13 }, { h: 'Publish fee', t: 'money', w: 12 }, { h: 'Weekly fee', t: 'money', w: 12 }, { h: 'Weekly from', t: 'date', w: 13 }, { h: 'Weekly stopped', t: 'date', w: 14 }, { h: 'Transfer fee', t: 'money', w: 12 }, { h: 'Transferred on', t: 'date', w: 14 }, { h: 'Received', t: 'money', w: 12 }, { h: 'To collect', t: 'money', w: 12 }, { h: 'Notes', w: 30 }],
+      rows: apps.map((a) => [a.client, a.app, a.status, a.liveDate, a.publishFee, a.weeklyFee, a.weeklyStart, a.weeklyEnd, a.transferFee, a.transferDate, appPaid(a), appDue(a).total, a.notes]) },
+    { name: 'App payments', cols: [{ h: 'Client', w: 24 }, { h: 'App', w: 28 }, { h: 'Date', t: 'date', w: 13 }, { h: 'Type', w: 11 }, { h: 'Amount', t: 'money', w: 12 }, { h: 'Note', w: 30 }],
+      rows: apps.flatMap((a) => (a.payments || []).map((p) => [a.client, a.app, p.date, p.type, p.amount, p.note])).sort((x, y) => (y[2] || '').localeCompare(x[2] || '')) },
+    { name: 'Retainers', cols: [{ h: 'Client', w: 28 }, { h: 'Service', w: 32 }, { h: 'Per month', t: 'money', w: 12 }, { h: 'Active', w: 8 }],
+      rows: db.retainers.map((r) => [r.client, r.service, r.amount, yes(r.active)]) },
+    { name: 'Marketing', cols: [{ h: 'Platform', w: 22 }, { h: 'Status', w: 14 }, { h: 'Response', w: 16 }, { h: 'Notes', w: 40 }],
+      rows: db.marketing.map((r) => [r.platform, r.status, r.response, r.notes]) },
+    { name: 'Expenses', cols: [{ h: 'Date', t: 'date', w: 13 }, { h: 'Item', w: 30 }, { h: 'Category', w: 16 }, { h: 'Amount', t: 'money', w: 12 }, { h: 'Notes', w: 34 }],
+      rows: [...db.expenses].sort((a, b) => (b.date || '').localeCompare(a.date || '')).map((r) => [r.date, r.item, r.category, r.amount, r.notes]) },
+    { name: 'To-do', cols: [{ h: 'Task', w: 40 }, { h: 'Budget', t: 'money', w: 12 }, { h: 'Due', t: 'date', w: 13 }, { h: 'Done', w: 8 }],
+      rows: db.todos.map((r) => [r.text, r.amount, r.due, yes(r.done)]) },
+    { name: 'Credentials', cols: [{ h: 'Client', w: 28 }, { h: 'Service', w: 28 }, { h: 'ID', w: 30 }, { h: 'Password saved in tracker', w: 24 }],
+      rows: allCreds().sort((a, b) => (a.rid ? 1 : 0) - (b.rid ? 1 : 0) || a.owner.localeCompare(b.owner)).map((c) => [c.owner, c.label, c.login, yes(c.enc)]) },
+  ];
+}
+function downloadExcel() {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(buildWorkbook(trackerSheets())); a.download = `foundly-tracker-${today()}.xlsx`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('Excel file downloaded — passwords are not included');
+}
+
 async function importFile(file) {
   const src = JSON.parse(await file.text());
   const rows = KINDS.flatMap((k) => (src[k] || []).map((o) => ({ id: o.id, kind: k, data: o })));
@@ -1347,6 +1440,7 @@ async function start(session) {
 
 $('#signOut').onclick = async () => { lockVault(); if (dirty.size) await flush(); await sb.auth.signOut(); };
 $('#backup').onclick = downloadBackup;
+$('#excelBtn').onclick = downloadExcel;
 $('#themeBtn').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
 document.addEventListener('keydown', (e) => {
   if (e.key !== '/' || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || !db) return;
