@@ -548,7 +548,7 @@ function planImport(book) {
     const name = Object.keys(book).find((n) => lc(n) === lc(sh.name)); if (!name) continue;
     const rows = book[name] || [], head = (rows[0] || []).map((h) => lc(h));
     const at = (c) => head.indexOf(lc(c.h));
-    if (at({ h: ROW_ID }) < 0) { plan.warn.push(`${sh.name}: no "${ROW_ID}" column, so the sheet was skipped. Only files from Download Excel can be imported.`); continue; }
+    if (at({ h: ROW_ID }) < 0) { plan.oldFile = true; plan.warn.push(`${sh.name}: no "${ROW_ID}" column, so the sheet was skipped. Only files from Download Excel can be imported.`); continue; }
     plan.sheets++;
     const index = new Map(sh.rows().map((x) => [x.o.id, x]));
     const seen = new Set();
@@ -640,7 +640,15 @@ async function importExcel(file) {
   let plan;
   try { plan = planImport(await readXlsx(file)); }
   catch (e) { return toast('Could not read that file: ' + e.message, true); }
-  if (!plan.sheets) return toast('No tracker sheets found. Use a file made with Download Excel.', true);
+  if (!plan.sheets) {
+    openModal(plan.oldFile
+      ? `<h2>This file is from an older version</h2>
+        <p><b>${esc(file.name)}</b> was downloaded before Import Excel was added, so it has no “Row ID” column to match its rows with the tracker.</p>
+        <p>Click <b>Download Excel</b> again and import the new file. Your browser may name repeat downloads like <span class="kw">foundly-tracker-${today()} (2).xlsx</span>, so pick the newest one.</p>`
+      : `<h2>Not a tracker file</h2><p><b>${esc(file.name)}</b> has none of the tracker's sheets (Leads, Expenses, To-do…). Use a file made with <b>Download Excel</b>.</p>`, () => {}, 'OK');
+    $('#mCancel').hidden = true;
+    return;
+  }
   const n = plan.updates.length + plan.adds.length;
   const group = (list, fmt) => { const m = new Map(); list.forEach((x) => { if (!m.has(x.sh.name)) m.set(x.sh.name, []); m.get(x.sh.name).push(x); }); return [...m].map(([k, xs]) => `<div class="imp-grp"><b>${esc(k)}</b> <span class="muted">${xs.length}</span><ul>${xs.slice(0, 40).map(fmt).join('')}${xs.length > 40 ? `<li class="muted">…and ${xs.length - 40} more</li>` : ''}</ul></div>`).join(''); };
   openModal(`<h2>Import from Excel</h2>
