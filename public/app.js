@@ -154,6 +154,16 @@ const cfg = window.TRACKER_CONFIG || {};
 const sb = window.supabase && cfg.SUPABASE_URL && !cfg.SUPABASE_URL.includes('YOUR-PROJECT') ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY) : null;
 let me = null; // signed-in user's email
 const meName = () => (me || '').split('@')[0];
+// First name for the greeting: "bushra.khan.network@…" → "Bushra". Emails that don't spell the
+// name are matched by a SHA-256 fingerprint so no address is written in this public code.
+const NAME_BY_HASH = { '6186c10adb4f70e619568b1a21ff187e8c85b5f1299ca3ff69d7dfc41192869e': 'Alok' };
+let myFirstName = null;
+const guessFirstName = (email) => { const w = (email || '').split('@')[0].split(/[._\-+]/)[0].replace(/\d+/g, ''); return w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : 'there'; };
+async function loadFirstName() {
+  myFirstName = guessFirstName(me);
+  try { const h = toHex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode((me || '').trim().toLowerCase()))); if (NAME_BY_HASH[h]) myFirstName = NAME_BY_HASH[h]; } catch (e) {}
+}
+const firstName = () => myFirstName || guessFirstName(me);
 const kindOf = new WeakMap(); // object -> kind
 const versionOf = new WeakMap(); // object -> db version it was loaded/saved at
 const dirty = new Set();
@@ -421,7 +431,7 @@ function renderDashboard() {
       ${x.n ? `<span class="cv" style="bottom:${(x.n / maxM) * 100}%">${x.n}</span>` : ''}<div class="stack" data-h="${(x.n / maxM) * 100}">${seg(x.won, 'green')}${seg(x.open, 'blue')}${seg(x.lost, 'red')}</div></div>`).join('');
 
   $('#main').innerHTML = `
-    <div class="hello">${greet}, ${esc(meName())} 👋</div>
+    <div class="hello">${greet}, ${esc(firstName())} 👋</div>
     <h1>Dashboard</h1><p class="sub">Everything at a glance. Click any card, bar or month to jump in.</p>
     ${review.length ? `<div class="callout clickable" id="reviewCallout"><b>${review.length} imported records need a quick check</b>
       Some rows in the spreadsheet had no date or a blank status, so the tracker made an assumption. They're marked with ⚠ in the lists.</div>` : ''}
@@ -1431,6 +1441,7 @@ async function start(session) {
   const { data: allowed, error } = await sb.rpc('am_i_allowed');
   if (error || !allowed) { loginNotice = `${esc(me)} is not on the team list. Ask the owner to add it in Supabase (allowed_users).`; started = false; await sb.auth.signOut(); return; }
   $('#login').hidden = true; $('#app').hidden = false;
+  loadFirstName().then(() => { if (ui.view === 'dashboard') render(); });
   $('#who').textContent = me; $('#mAvatar').innerHTML = avatar(meName()); $('#meAvatar').outerHTML = avatar(meName()).replace('class="avatar"', 'class="avatar" id="meAvatar"');
   setSaveState('Loading…');
   try {
