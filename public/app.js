@@ -722,7 +722,7 @@ $('#menuBtn').onclick = () => toggleMenu(true);
 $('#mMore').onclick = () => toggleMenu(true);
 $('#navBack').onclick = () => toggleMenu(false);
 
-function render() {
+function render(skipDrawer = false) {
   if (!db) return;
   document.querySelectorAll('#nav a, #mbar a').forEach((a) => a.classList.toggle('active', a.dataset.view === ui.view));
   const navLink = document.querySelector(`#nav a[data-view="${ui.view}"]`);
@@ -737,7 +737,7 @@ function render() {
   (views[ui.view] || renderDashboard)();
   if (fresh) { countUp($('#main')); window.scrollTo(0, 0); }
   bindTips($('#main'));
-  if (ui.openId) renderDrawer();
+  if (ui.openId && !skipDrawer) renderDrawer();
 }
 
 // ---------- dashboard ----------
@@ -944,7 +944,7 @@ function renderLeads() {
 }
 
 function leadTable(list, { select = false, compact = false } = {}) {
-  return `<table id="leadTable"><thead><tr>${select ? '<th style="width:28px"><input type="checkbox" id="selAll"></th>' : ''}
+  return `<div class="hscroll"><table id="leadTable"><thead><tr>${select ? '<th style="width:28px"><input type="checkbox" id="selAll"></th>' : ''}
     <th>Name</th><th>Contact</th><th style="width:140px">Stage</th><th class="num">Deal</th><th>Next step</th>${compact ? '<th>Follow-up</th>' : '<th>Latest note</th>'}<th></th></tr></thead><tbody>
     ${list.map((r) => {
       const moves = (r.history || []).filter((h) => h.type === 'month_moved');
@@ -960,7 +960,7 @@ function leadTable(list, { select = false, compact = false } = {}) {
         <td class="c-next ${r.nextStep || (!compact && r.followUp) ? '' : 'blank'}">${esc(r.nextStep || '')}${!compact && r.followUp ? `<div class="cell-muted ${r.followUp <= today() ? 'flag' : ''}">Follow up ${when(r.followUp)}</div>` : ''}</td>
         <td class="c-note ${compact || last ? '' : 'blank'}">${compact ? `<span class="flag">${when(r.followUp)}</span>` : `<span class="cell-muted">${esc(last ? last.text : '')}</span>`}</td>
         <td class="c-move" data-stop><button class="ghost moveBtn" title="Move to another month">Move</button></td></tr>`;
-    }).join('')}</tbody></table>`;
+    }).join('')}</tbody></table></div>`;
 }
 
 function bindLeadTable() {
@@ -1058,7 +1058,7 @@ function projectTable(list) {
   const col = PROJ_COLS.find((c) => c.key === sort.key) || PROJ_COLS[2];
   const rows = [...list].sort((a, b) => { const x = col.get(a), y = col.get(b); return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || (a.name || '').localeCompare(b.name || ''); });
   const tot = (f) => money(list.reduce((s, r) => s + f(r), 0));
-  return `<table id="projTable"><thead><tr>${PROJ_COLS.map((c) => `<th class="sortable ${c.num ? 'num' : ''} ${c.key === col.key ? 'sorted' : ''}" data-sort="${c.key}">${c.label}<span class="arrow">${c.key === col.key ? (sort.dir > 0 ? '▲' : '▼') : '↕'}</span></th>`).join('')}</tr></thead><tbody>
+  return `<div class="hscroll"><table id="projTable"><thead><tr>${PROJ_COLS.map((c) => `<th class="sortable ${c.num ? 'num' : ''} ${c.key === col.key ? 'sorted' : ''}" data-sort="${c.key}">${c.label}<span class="arrow">${c.key === col.key ? (sort.dir > 0 ? '▲' : '▼') : '↕'}</span></th>`).join('')}</tr></thead><tbody>
     ${rows.map((r) => { const d = +r.dealAmount || 0, pd = paid(r), pr = r.progress || 'Yet to begin', pc = d ? Math.min(100, (pd / d) * 100) : 0;
       return `<tr class="click" data-id="${r.id}">
         <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}</div></div></td>
@@ -1068,7 +1068,7 @@ function projectTable(list) {
         <td data-label="Due" class="num c-due ${d - pd > 0 ? 'money-neg' : 'money-pos'}">${d - pd > 0 ? money(d - pd) : 'Paid up'}</td>
         <td class="c-pct" style="min-width:110px"><div class="minibar"><div class="bar" style="margin:0;flex:1"><i style="width:${pc}%"></i></div><span>${Math.round(pc)}%</span></div></td>
         <td class="cell-muted c-next ${r.nextStep ? '' : 'blank'}" style="max-width:220px">${esc(r.nextStep || '')}</td></tr>`; }).join('')}</tbody>
-    <tfoot><tr><td><b>${list.length} projects</b></td><td></td><td></td><td class="num"><b>${tot((r) => +r.dealAmount || 0)}</b></td><td class="num"><b>${tot(paid)}</b></td><td class="num"><b>${tot((r) => (+r.dealAmount || 0) - paid(r))}</b></td><td></td><td></td></tr></tfoot></table>`;
+    <tfoot><tr><td><b>${list.length} projects</b></td><td></td><td></td><td class="num"><b>${tot((r) => +r.dealAmount || 0)}</b></td><td class="num"><b>${tot(paid)}</b></td><td class="num"><b>${tot((r) => (+r.dealAmount || 0) - paid(r))}</b></td><td></td><td></td></tr></tfoot></table></div>`;
 }
 function bindProjectTable() {
   const t = $('#projTable'); if (!t) return;
@@ -1165,7 +1165,15 @@ function renderDrawer() {
     if (k === 'name' && !v.trim()) { el.value = r.name; return; }
     if (!setField(r, k, v)) { el.value = r[k] ?? ''; return; }
     if (k === 'stage' && v === 'Won') celebrate(r.name);
-    render();
+    // Only redraw the panel when the change shows up in it; otherwise the box you just clicked or
+    // tabbed into would be replaced and lose the click.
+    const shows = ['name', 'stage', 'dealAmount'].includes(k);
+    render(true);
+    if (shows) setTimeout(() => { // after the cursor has moved: redraw, then put it back where it went
+      const a = document.activeElement, sel = a && d.contains(a) ? (a.dataset.f ? `[data-f="${a.dataset.f}"]` : a.id ? '#' + a.id : null) : null;
+      if (ui.openId === r.id) renderDrawer();
+      if (sel) d.querySelector(sel)?.focus();
+    }, 0);
   }));
   $('#pAdd').onclick = () => {
     const amt = Number($('#pAmt').value), note = $('#pNote').value.trim();
@@ -1711,8 +1719,9 @@ function showLogin(msg = '', offline = false) {
   if ($('#offXl')) $('#offXl').onclick = downloadExcel;
   if (!sb) return;
   const go = async () => {
-    const { error } = await sb.auth.signInWithPassword({ email: $('#lEmail').value.trim(), password: $('#lPass').value });
-    if (error) showLogin(esc(error.message), error.status === 0 || /fetch|network|timed? ?out|load failed/i.test(error.message));
+    const email = $('#lEmail').value.trim();
+    const { error } = await sb.auth.signInWithPassword({ email, password: $('#lPass').value });
+    if (error) { showLogin(esc(error.message), error.status === 0 || /fetch|network|timed? ?out|load failed/i.test(error.message)); $('#lEmail').value = email; $('#lPass').focus(); }
   };
   $('#lGo').onclick = go;
   $('#lPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
