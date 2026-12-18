@@ -576,3 +576,8 @@ button.linkish { background: none; border: 0; padding: 4px 2px; color: var(--acc
   #leadTable .c-move { width: 1%; }
 }
 @media (min-width: 761px) { #projTable { min-width: 900px; } }
+/* Long words (names, emails, phone numbers run together) wrap instead of spilling over other text */
+body { overflow-wrap: break-word; }
+.pcard .name > span { min-width: 0; overflow-wrap: anywhere; }
+.namecell > div, .namecell b { min-width: 0; overflow-wrap: anywhere; }
+.me-chip .who { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }

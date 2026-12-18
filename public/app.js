@@ -1742,7 +1742,7 @@ async function start(session) {
   if (error || !allowed) { loginNotice = `${esc(me)} is not on the team list. Ask the owner to add it in Supabase (allowed_users).`; started = false; await sb.auth.signOut(); return; }
   $('#login').hidden = true; $('#app').hidden = false;
   loadFirstName().then(() => { if (ui.view === 'dashboard') render(); });
-  $('#who').textContent = me; $('#mAvatar').innerHTML = avatar(meName()); $('#meAvatar').outerHTML = avatar(meName()).replace('class="avatar"', 'class="avatar" id="meAvatar"');
+  $('#who').textContent = me; $('#who').title = me; $('#mAvatar').innerHTML = avatar(meName()); $('#meAvatar').outerHTML = avatar(meName()).replace('class="avatar"', 'class="avatar" id="meAvatar"');
   setSaveState('Loading…');
   try {
     await loadAll();
