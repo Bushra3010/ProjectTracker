@@ -36,6 +36,63 @@ const paid = (r) => (r.payments || []).reduce((s, p) => s + (+p.amount || 0), 0)
 const isProject = (r) => r.stage === 'Won';
 const byId = (id) => db.records.find((r) => r.id === id);
 const pillClass = (s) => String(s).replace(/\s/g, '');
+const stageCls = (s) => 's-' + pillClass(s || 'New');
+const progCls = (p) => 'p-' + pillClass(p || 'Yet to begin');
+const AV = ['#6a4ce2,#ee7fac', '#257de0,#00b894', '#f47230,#f2a600', '#00b894,#7bd88f', '#ec4647,#f47230', '#6a4ce2,#257de0', '#ee7fac,#f2a600'];
+const avatar = (name) => {
+  const n = String(name || '?').trim(); let h = 0; for (const ch of n) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const ini = n.split(/[\s\-–]+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '?';
+  return `<span class="avatar" style="background:linear-gradient(135deg,${AV[h % AV.length]})">${esc(ini)}</span>`;
+};
+const SVG = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const ICON = {
+  leads: SVG('<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>'),
+  rocket: SVG('<path d="M4.5 16.5c-1.5 1.3-2 5-2 5s3.7-.5 5-2c.7-.8.7-2.1-.1-2.9a2.2 2.2 0 0 0-2.9-.1z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.9A12.9 12.9 0 0 1 22 2c0 2.7-.8 7.5-6 11a22.4 22.4 0 0 1-4 2z"/>'),
+  trophy: SVG('<path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18M4 22h16M10 14.7V17c0 .6-.5 1-1 1.2C7.8 18.8 7 20.2 7 22M14 14.7V17c0 .6.5 1 1 1.2 1.2.5 2 2 2 3.8"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2z"/>'),
+  wallet: SVG('<path d="M20 12V8H6a2 2 0 0 1 0-4h12v4"/><path d="M4 6v12a2 2 0 0 0 2 2h14v-4"/><path d="M18 12a2 2 0 0 0 0 4h4v-4z"/>'),
+  clock: SVG('<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>'),
+  repeat: SVG('<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>'),
+  bell: SVG('<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>'),
+  lock: SVG('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
+  chart: SVG('<path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 6-6"/>'),
+};
+const STAGE_TONE = { New: 'gray', Contacted: 'blue', Meeting: 'violet', Proposal: 'yellow', 'Almost Done': 'orange', Won: 'green', Lost: 'red' };
+const PROG_TONE = { 'Yet to begin': 'gray', 'In progress': 'blue', Testing: 'violet', Done: 'green', 'On hold': 'orange' };
+
+// hover tooltip used by the charts
+function bindTips(root) {
+  const tip = $('#tip');
+  root.querySelectorAll('[data-tip]').forEach((el) => {
+    el.addEventListener('mouseenter', () => { tip.innerHTML = el.dataset.tip; tip.hidden = false; });
+    el.addEventListener('mousemove', (e) => { tip.style.left = e.clientX + 'px'; tip.style.top = e.clientY + 'px'; });
+    el.addEventListener('mouseleave', () => (tip.hidden = true));
+  });
+}
+// numbers that count up when a screen first opens
+function countUp(root) {
+  root.querySelectorAll('[data-n]').forEach((el) => {
+    const end = +el.dataset.n, isMoney = el.dataset.fmt === 'money', t0 = performance.now(), dur = 700;
+    if (!end || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const step = (t) => { const k = Math.min(1, (t - t0) / dur), v = end * (1 - Math.pow(1 - k, 3)); el.textContent = isMoney ? money(Math.round(v)) : Math.round(v); if (k < 1) requestAnimationFrame(step); };
+    requestAnimationFrame(step);
+  });
+}
+// a small burst of confetti when a lead is won
+function celebrate(name) {
+  toast(`🎉 ${name} is now a project`);
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const colors = ['#d5fb74', '#6a4ce2', '#ee7fac', '#00b894', '#f2a600', '#257de0', '#f47230'];
+  for (let i = 0; i < 90; i++) {
+    const c = document.createElement('i'); c.className = 'confetti';
+    c.style.background = colors[i % colors.length];
+    document.body.appendChild(c);
+    const x0 = innerWidth / 2, y0 = innerHeight * 0.35, a = Math.random() * Math.PI * 2, v = 180 + Math.random() * 320;
+    c.animate([{ transform: `translate(${x0}px,${y0}px) rotate(0)`, opacity: 1 },
+      { transform: `translate(${x0 + Math.cos(a) * v}px,${y0 + Math.sin(a) * v * 0.6 + 380}px) rotate(${Math.random() * 720}deg)`, opacity: 0 }],
+      { duration: 1100 + Math.random() * 700, easing: 'cubic-bezier(.2,.7,.4,1)' }).onfinish = () => c.remove();
+  }
+}
+function setTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('tracker-theme', t); } catch (e) {} }
 
 function toast(msg, err = false) {
   const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); t.hidden = false;
@@ -234,7 +291,11 @@ function render() {
   const open = allCreds().filter((c) => c.status !== CRED_DONE).length;
   $('#credBadge').textContent = open || '';
   const views = { dashboard: renderDashboard, leads: renderLeads, projects: renderProjects, retainers: renderRetainers, marketing: renderMarketing, expenses: renderExpenses, todos: renderTodos, credentials: renderCredentials };
+  const fresh = ui.lastView !== ui.view; ui.lastView = ui.view;
+  $('#main').classList.toggle('no-anim', !fresh);
   (views[ui.view] || renderDashboard)();
+  if (fresh) { countUp($('#main')); window.scrollTo(0, 0); }
+  bindTips($('#main'));
   if (ui.openId) renderDrawer();
 }
 
@@ -271,30 +332,62 @@ function renderDashboard() {
   }).join('');
 
   if (!R.length && !db.retainers.length) return renderEmpty();
+  const hr = new Date().getHours(), greet = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
+  const openVal = open.reduce((s, r) => s + (+r.dealAmount || 0), 0);
+  const pct = dealTotal ? (collected / dealTotal) * 100 : 0;
+
+  // pipeline: how many leads sit in each stage (all months)
+  const stageN = STAGES.map((st) => ({ st, n: R.filter((r) => r.stage === st).length, v: R.filter((r) => r.stage === st).reduce((s, r) => s + (+r.dealAmount || 0), 0) }));
+  const maxN = Math.max(1, ...stageN.map((x) => x.n));
+  const funnel = stageN.map(({ st, n, v }) => `<div class="frow tone-${STAGE_TONE[st]}" data-stage="${st}" data-tip="<b>${st}</b><br>${n} lead${n === 1 ? '' : 's'}${v ? ' · ' + money(v) : ''}<br><i>Click to open the list</i>">
+      <span class="fl">${st}</span><span class="track"><i data-w="${(n / maxN) * 100}"></i></span><span class="fv">${n}</span></div>`).join('');
+
+  // leads per month, split into won / open / lost
+  const ms = monthsInData().slice(-12);
+  const per = ms.map((m) => { const inM = R.filter((r) => r.month === m); return { m, won: inM.filter(isProject).length, open: inM.filter((r) => OPEN_STAGES.includes(r.stage)).length, lost: inM.filter((r) => r.stage === 'Lost').length, n: inM.length }; });
+  const maxM = Math.max(1, ...per.map((x) => x.n));
+  const seg = (n, tone) => (n ? `<i style="flex:${n};background:var(--c-${tone})"></i>` : '');
+  const cols = per.map((x) => `<div class="colw ${x.m === thisMonth() ? 'now' : ''}" data-month="${x.m}" data-tip="<b>${monthLabel(x.m)}</b><br>${x.n} leads · ${x.won} won · ${x.open} open · ${x.lost} lost<br><i>Click to open the month</i>">
+      ${x.n ? `<span class="cv" style="bottom:${(x.n / maxM) * 100}%">${x.n}</span>` : ''}<div class="stack" data-h="${(x.n / maxM) * 100}">${seg(x.won, 'green')}${seg(x.open, 'blue')}${seg(x.lost, 'red')}</div></div>`).join('');
+
   $('#main').innerHTML = `
-    <h1>Dashboard</h1><p class="sub">Everything at a glance. Click a month to open its leads.</p>
-    ${review.length ? `<div class="callout"><b>${review.length} imported records need a quick check</b>
+    <div class="hello">${greet}, ${esc(meName())} 👋</div>
+    <h1>Dashboard</h1><p class="sub">Everything at a glance. Click any card, bar or month to jump in.</p>
+    ${review.length ? `<div class="callout clickable" id="reviewCallout"><b>${review.length} imported records need a quick check</b>
       Some rows in the spreadsheet had no date or a blank status, so the tracker made an assumption. They're marked with ⚠ in the lists.</div>` : ''}
     <div class="cards">
-      ${stat('Open leads', open.length, money(open.reduce((s, r) => s + (+r.dealAmount || 0), 0)) + ' potential')}
-      ${stat('Active projects', active.length, projects.length + ' won in total')}
-      ${stat('Won deal value', money(dealTotal))}
-      ${stat('Collected', money(collected), Math.round((collected / (dealTotal || 1)) * 100) + '% of won value')}
-      ${stat('Outstanding', money(dealTotal - collected), 'still to be paid')}
-      ${stat('Monthly retainers', money(retainerTotal), 'active per month')}
-      ${stat('Follow-ups due', due.length)}
-      ${stat('Logins to secure', allCreds().filter((c) => c.status !== CRED_DONE).length, 'see Credentials')}
+      ${stat('Open leads', open.length, money(openVal) + ' potential', { tone: 'blue', icon: 'leads', go: 'leads:open' })}
+      ${stat('Active projects', active.length, projects.length + ' won in total', { tone: 'violet', icon: 'rocket', go: 'projects' })}
+      ${stat('Won deal value', dealTotal, 'across all projects', { tone: 'green', icon: 'trophy', fmt: 'money', go: 'projects' })}
+      ${stat('Collected', collected, 'of won value', { tone: 'aqua', ring: pct, fmt: 'money', go: 'projects' })}
+      ${stat('Outstanding', dealTotal - collected, 'still to be paid', { tone: 'orange', icon: 'wallet', fmt: 'money', go: 'projects' })}
+      ${stat('Monthly retainers', retainerTotal, 'active per month', { tone: 'pink', icon: 'repeat', fmt: 'money', go: 'retainers' })}
+      ${stat('Follow-ups due', due.length, due.length ? 'see the list below' : 'all clear', { tone: 'yellow', icon: 'bell' })}
+      ${stat('Logins to secure', allCreds().filter((c) => c.status !== CRED_DONE).length, 'see Credentials', { tone: 'red', icon: 'lock', go: 'credentials' })}
     </div>
-    <h2>By month</h2>
+    <div class="dash-grid">
+      <div class="card"><div class="panel-title"><b>Pipeline</b><span>leads in each stage, all months</span></div><div class="funnel">${funnel}</div></div>
+      <div class="card"><div class="panel-title"><b>Leads per month</b><span>last ${ms.length} months</span></div>
+        <div class="cols">${cols}</div><div class="xlabels">${per.map((x) => `<span>${MONTHS[+x.m.slice(5, 7) - 1]}${x.m.slice(2, 4) !== thisMonth().slice(2, 4) ? " '" + x.m.slice(2, 4) : ''}</span>`).join('')}</div>
+        <div class="legend"><span style="--c:var(--c-green)">Won</span><span style="--c:var(--c-blue)">Open</span><span style="--c:var(--c-red)">Lost</span></div></div>
+    </div>
+    <h2 style="--h:var(--c-blue)">By month</h2>
     <table><thead><tr><th>Month</th><th class="num">Leads</th><th class="num">Open</th><th class="num">Won</th><th class="num">Lost</th>
       <th class="num">Won value</th><th class="num">Collected</th><th class="num">Moved in</th><th class="num">Moved out</th></tr></thead><tbody>${rows}</tbody></table>
-    <h2>Follow-ups due</h2>
-    ${due.length ? leadTable(due, { compact: true }) : '<div class="empty">Nothing due. Set a follow-up date on a lead to see it here.</div>'}`;
-  $('#main').querySelectorAll('tr[data-month]').forEach((tr) => tr.addEventListener('click', () => { ui.month = tr.dataset.month; ui.stage = 'all'; go('leads'); }));
+    <h2 style="--h:var(--c-yellow)">Follow-ups due</h2>
+    ${due.length ? leadTable(due, { compact: true }) : '<div class="empty"><span class="big">🎯</span>Nothing due. Set a follow-up date on a lead to see it here.</div>'}`;
+  $('#main').querySelectorAll('[data-month]').forEach((tr) => tr.addEventListener('click', () => { $('#tip').hidden = true; ui.month = tr.dataset.month; ui.stage = 'all'; go('leads'); }));
+  $('#main').querySelectorAll('.frow').forEach((f) => f.addEventListener('click', () => { $('#tip').hidden = true; ui.month = 'all'; ui.stage = f.dataset.stage; go('leads'); }));
+  if ($('#reviewCallout')) $('#reviewCallout').onclick = () => { ui.month = 'all'; ui.stage = 'all'; ui.search = ''; ui.reviewOnly = true; go('leads'); };
+  bindStats($('#main'));
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    $('#main').querySelectorAll('.track i').forEach((i) => (i.style.width = i.dataset.w + '%'));
+    $('#main').querySelectorAll('.stack').forEach((i) => (i.style.height = i.dataset.h + '%'));
+  }));
   bindLeadTable();
 }
 function renderEmpty() {
-  $('#main').innerHTML = `<h1>Welcome</h1><p class="sub">The database is empty.</p>
+  $('#main').innerHTML = `<h1>Welcome 👋</h1><p class="sub">The database is empty.</p>
     <div class="card" style="max-width:560px"><b>Bring in your existing data</b>
       <p class="muted">Choose <code>data/data.json</code> from the Project Management folder (made from your spreadsheet, without passwords), or a backup file you downloaded earlier. Only one of you needs to do this.</p>
       <input type="file" id="impFile" accept=".json,application/json"></div>
@@ -305,7 +398,15 @@ function renderEmpty() {
     catch (err) { toast('Import failed: ' + err.message, true); setSaveState('Import failed', true); }
   };
 }
-const stat = (label, value, hint = '') => `<div class="card stat"><div class="label">${label}</div><div class="value">${value}</div>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+// stat(label, number, hint, { tone, icon, fmt:'money', go, ring })
+const stat = (label, value, hint = '', o = {}) => {
+  const isNum = typeof value === 'number';
+  const shown = isNum ? (o.fmt === 'money' ? money(value) : value) : value;
+  const lead = o.ring != null ? `<div class="ring" style="--p:${Math.max(0, Math.min(100, o.ring))}"><b>${Math.round(o.ring)}%</b></div>` : o.icon ? `<div class="ico">${ICON[o.icon]}</div>` : '';
+  return `<div class="card stat tone-${o.tone || 'violet'}" ${o.go ? `data-go="${o.go}"` : ''}>${lead}<div class="body"><div class="label">${label}</div>
+    <div class="value" ${isNum ? `data-n="${value}" data-fmt="${o.fmt || ''}"` : ''}>${shown}</div>${hint ? `<div class="hint">${hint}</div>` : ''}</div></div>`;
+};
+const bindStats = (root) => root.querySelectorAll('.stat[data-go]').forEach((c) => c.addEventListener('click', () => { const [v, st] = c.dataset.go.split(':'); if (st) { ui.month = 'all'; ui.stage = st; } go(v); }));
 
 // ---------- leads ----------
 function renderLeads() {
@@ -315,6 +416,8 @@ function renderLeads() {
   let list = db.records.filter((r) => ui.month === 'all' || r.month === ui.month);
   const counts = Object.fromEntries(STAGES.map((s) => [s, list.filter((r) => r.stage === s).length]));
   const openCount = list.filter((r) => OPEN_STAGES.includes(r.stage)).length;
+  const allCount = list.length;
+  if (ui.reviewOnly) list = list.filter((r) => r.needsReview);
   if (ui.stage === 'open') list = list.filter((r) => OPEN_STAGES.includes(r.stage));
   else if (ui.stage !== 'all') list = list.filter((r) => r.stage === ui.stage);
   if (q) list = list.filter((r) => [r.name, r.phone, r.email, r.requirement, r.nextStep, ...(r.notes || []).map((n) => n.text)].join(' ').toLowerCase().includes(q));
@@ -329,21 +432,24 @@ function renderLeads() {
     <div class="tabs">
       ${months.map((m) => `<span class="tab ${ui.month === m ? 'active' : ''}" data-m="${m}">${monthLabel(m)}<small>${db.records.filter((r) => r.month === m).length}</small></span>`).join('')}
       <span class="tab ${ui.month === 'all' ? 'active' : ''}" data-m="all">All months</span>
-      <span class="tab" data-m="+" title="Start a new month">+ Month</span>
+      <span class="tab add" data-m="+" title="Start a new month">+ Month</span>
     </div>
     <div class="row" style="margin-bottom:12px">
-      <select id="stageFilter">
-        <option value="open" ${ui.stage === 'open' ? 'selected' : ''}>Open leads (${openCount})</option>
-        <option value="all" ${ui.stage === 'all' ? 'selected' : ''}>All stages (${Object.values(counts).reduce((a, b) => a + b, 0)})</option>
-        ${STAGES.map((s) => `<option value="${s}" ${ui.stage === s ? 'selected' : ''}>${s} (${counts[s]})</option>`).join('')}
-      </select>
-      <input id="search" placeholder="Search name, phone, notes…" value="${esc(ui.search)}" style="width:260px">
+      <div class="chips" id="stageChips">
+        <span class="chip tone-gray ${ui.stage === 'all' ? 'on' : ''}" data-s="all">All <small>${allCount}</small></span>
+        <span class="chip tone-violet ${ui.stage === 'open' ? 'on' : ''}" data-s="open">Open <small>${openCount}</small></span>
+        ${STAGES.map((st) => `<span class="chip tone-${STAGE_TONE[st]} ${ui.stage === st ? 'on' : ''}" data-s="${st}">${st} <small>${counts[st]}</small></span>`).join('')}
+        ${ui.reviewOnly ? `<span class="chip tone-orange on" id="reviewChip" title="Click to clear">⚠ Needs a check ✕</span>` : ''}
+      </div>
+    </div>
+    <div class="row" style="margin-bottom:14px">
+      <label class="search"><input id="search" placeholder="Search name, phone, notes…" value="${esc(ui.search)}"><kbd>/</kbd></label>
       <span class="spacer"></span>
       <span class="muted" id="selInfo"></span>
       <button id="bulkMove" disabled>Move selected…</button>
     </div>
-    ${list.length ? leadTable(list, { select: true }) : '<div class="empty">No leads here. Use “+ Add lead”, or pick another month or stage.</div>'}
-    ${movedOut.length ? `<h2>Moved out of ${monthLabel(ui.month)}</h2>
+    ${list.length ? leadTable(list, { select: true }) : '<div class="empty"><span class="big">🔍</span>No leads here. Use “+ Add lead”, or pick another month or stage.</div>'}
+    ${movedOut.length ? `<h2 style="--h:var(--c-blue)">Moved out of ${monthLabel(ui.month)}</h2>
       <table><thead><tr><th>Lead</th><th>Moved to</th><th>When</th><th>Reason</th></tr></thead><tbody>
       ${movedOut.map(({ r, h }) => `<tr class="click" data-id="${r.id}"><td>${esc(r.name)}</td><td>${monthLabel(h.to)}${r.month !== h.to ? ` <span class="cell-muted">(now ${monthLabel(r.month)})</span>` : ''}</td><td>${when(h.at)}</td><td>${esc(h.note || '')}</td></tr>`).join('')}
       </tbody></table>` : ''}`;
@@ -358,10 +464,11 @@ function renderLeads() {
       });
       return;
     }
-    ui.month = t.dataset.m; ui.selected.clear(); renderLeads();
+    ui.month = t.dataset.m; ui.selected.clear(); $('#main').classList.add('no-anim'); renderLeads();
   }));
-  $('#stageFilter').addEventListener('change', (e) => { ui.stage = e.target.value; renderLeads(); });
-  $('#search').addEventListener('input', (e) => { ui.search = e.target.value; const pos = e.target.selectionStart; renderLeads(); const s = $('#search'); s.focus(); s.setSelectionRange(pos, pos); });
+  $('#stageChips').querySelectorAll('[data-s]').forEach((c) => c.addEventListener('click', () => { ui.stage = c.dataset.s; renderLeads(); }));
+  if ($('#reviewChip')) $('#reviewChip').onclick = () => { ui.reviewOnly = false; renderLeads(); };
+  $('#search').addEventListener('input', (e) => { ui.search = e.target.value; const pos = e.target.selectionStart; $('#main').classList.add('no-anim'); renderLeads(); const s = $('#search'); s.focus(); s.setSelectionRange(pos, pos); });
   $('#addLead').addEventListener('click', () => addLead(ui.month === 'all' ? thisMonth() : ui.month));
   $('#bulkMove').addEventListener('click', () => moveDialog([...ui.selected].map(byId)));
   $('#main').querySelectorAll('tr[data-id]').forEach((tr) => !tr.closest('#leadTable') && tr.addEventListener('click', () => openDrawer(tr.dataset.id)));
@@ -377,11 +484,11 @@ function leadTable(list, { select = false, compact = false } = {}) {
       const last = (r.notes || [])[r.notes.length - 1];
       return `<tr class="click" data-id="${r.id}">
         ${select ? `<td data-stop><input type="checkbox" class="sel" ${ui.selected.has(r.id) ? 'checked' : ''}></td>` : ''}
-        <td><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}
+        <td><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}
           ${moves.length ? `<span class="moved" title="${esc(moves.map((m) => monthLabel(m.from) + ' → ' + monthLabel(m.to)).join(', '))}">moved from ${monthLabel(moves[moves.length - 1].from)}</span>` : ''}
-          ${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}${compact ? `<div class="cell-muted">${monthLabel(r.month)}</div>` : ''}</td>
+          ${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}${compact ? `<div class="cell-muted">${monthLabel(r.month)}</div>` : ''}</div></div></td>
         <td>${esc(r.phone || '')}${r.email ? `<div class="cell-muted">${esc(r.email)}</div>` : ''}</td>
-        <td data-stop><select class="stageSel">${STAGES.map((s) => `<option ${s === r.stage ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+        <td data-stop><select class="stageSel ${stageCls(r.stage)}">${STAGES.map((s) => `<option ${s === r.stage ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
         <td class="num">${money(r.dealAmount)}</td>
         <td>${esc(r.nextStep || '')}${!compact && r.followUp ? `<div class="cell-muted ${r.followUp <= today() ? 'flag' : ''}">Follow up ${when(r.followUp)}</div>` : ''}</td>
         <td>${compact ? `<span class="flag">${when(r.followUp)}</span>` : `<span class="cell-muted">${esc(last ? last.text : '')}</span>`}</td>
@@ -394,7 +501,7 @@ function bindLeadTable() {
   t.querySelectorAll('tbody tr').forEach((tr) => {
     const r = byId(tr.dataset.id);
     tr.addEventListener('click', (e) => { if (!e.target.closest('[data-stop]')) openDrawer(r.id); });
-    tr.querySelector('.stageSel').addEventListener('change', (e) => { setField(r, 'stage', e.target.value); if (e.target.value === 'Won') toast(`${r.name} is now a project`); render(); });
+    tr.querySelector('.stageSel').addEventListener('change', (e) => { setField(r, 'stage', e.target.value); if (e.target.value === 'Won') celebrate(r.name); render(); });
     tr.querySelector('.moveBtn').addEventListener('click', () => moveDialog([r]));
     const cb = tr.querySelector('.sel');
     if (cb) cb.addEventListener('change', () => { cb.checked ? ui.selected.add(r.id) : ui.selected.delete(r.id); updateSel(); });
@@ -440,25 +547,26 @@ function renderProjects() {
     <h1>Projects</h1><p class="sub">Won leads, from kickoff to delivery. Drag a card to change its progress; click it for payments, notes and history.</p>
     <div class="tabs"><span class="tab ${ui.projMonth === 'all' ? 'active' : ''}" data-m="all">All<small>${projects.length}</small></span>
       ${months.map((m) => `<span class="tab ${ui.projMonth === m ? 'active' : ''}" data-m="${m}">${monthLabel(m)}<small>${projects.filter((r) => r.month === m).length}</small></span>`).join('')}</div>
-    <div class="cards" style="margin-bottom:16px">${stat('Deal value', money(deal))}${stat('Collected', money(got))}${stat('Outstanding', money(deal - got))}</div>
+    <div class="cards" style="margin-bottom:18px">${stat('Deal value', deal, list.length + ' projects', { tone: 'green', icon: 'trophy', fmt: 'money' })}${stat('Collected', got, 'of deal value', { tone: 'aqua', ring: deal ? (got / deal) * 100 : 0, fmt: 'money' })}${stat('Outstanding', deal - got, 'still to be paid', { tone: 'orange', icon: 'wallet', fmt: 'money' })}</div>
     <div class="board">${PROGRESS.map((p) => {
       const cards = list.filter((r) => (r.progress || 'Yet to begin') === p);
-      return `<div class="col" data-p="${p}"><h4>${p}<span class="muted">${cards.length}</span></h4>
+      return `<div class="col tone-${PROG_TONE[p]}" data-p="${p}"><h4><span><span class="dot"></span>${p}</span><span class="count">${cards.length}</span></h4>${cards.length ? '' : '<div class="empty-col">Drop a project here</div>'}
         ${cards.map((r) => { const pd = paid(r), d = +r.dealAmount || 0; return `<div class="pcard" draggable="true" data-id="${r.id}">
-          <div class="name">${esc(r.name)}${r.needsReview ? ' <span class="flag">⚠</span>' : ''}</div>
-          <div class="meta"><span>${money(d)}</span><span>${monthLabel(r.month)}</span></div>
+          <div class="name">${avatar(r.name)}<span>${esc(r.name)}${r.needsReview ? ' <span class="flag">⚠</span>' : ''}</span></div>
+          <div class="meta"><b>${money(d)}</b><span>${monthLabel(r.month)}</span></div>
           <div class="meta"><span>Paid ${money(pd)}</span><span class="${d - pd > 0 ? 'money-neg' : 'money-pos'}">${d - pd > 0 ? money(d - pd) + ' due' : 'Paid up'}</span></div>
           <div class="bar"><i style="width:${d ? Math.min(100, (pd / d) * 100) : 0}%"></i></div></div>`; }).join('')}</div>`;
     }).join('')}</div>`;
-  $('#main').querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => { ui.projMonth = t.dataset.m; renderProjects(); }));
+  $('#main').querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => { ui.projMonth = t.dataset.m; $('#main').classList.add('no-anim'); renderProjects(); }));
   $('#main').querySelectorAll('.pcard').forEach((c) => {
     c.addEventListener('click', () => openDrawer(c.dataset.id));
-    c.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', c.dataset.id));
+    c.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', c.dataset.id); c.classList.add('dragging'); });
+    c.addEventListener('dragend', () => c.classList.remove('dragging'));
   });
   $('#main').querySelectorAll('.col').forEach((col) => {
     col.addEventListener('dragover', (e) => { e.preventDefault(); col.classList.add('over'); });
     col.addEventListener('dragleave', () => col.classList.remove('over'));
-    col.addEventListener('drop', (e) => { e.preventDefault(); col.classList.remove('over'); const r = byId(e.dataTransfer.getData('text/plain')); if (r) { setField(r, 'progress', col.dataset.p); render(); } });
+    col.addEventListener('drop', (e) => { e.preventDefault(); col.classList.remove('over'); const r = byId(e.dataTransfer.getData('text/plain')); if (r && r.progress !== col.dataset.p) { setField(r, 'progress', col.dataset.p); toast(`${r.name} → ${col.dataset.p}`); render(); } });
   });
 }
 
@@ -488,11 +596,18 @@ function renderDrawer() {
     : type === 'textarea' ? `<textarea data-f="${key}" rows="2">${esc(r[key] || '')}</textarea>`
     : `<input data-f="${key}" type="${type}" value="${esc(r[key] ?? '')}" ${opts.ro ? 'readonly' : ''}>`}</div>`;
 
-  d.innerHTML = `<button class="ghost close" id="dClose">✕ Close</button>
-    <h1 style="padding-right:80px">${esc(r.name)}</h1>
-    <div class="row" style="margin:6px 0 14px"><span class="pill ${pillClass(r.stage)}">${r.stage}</span>
-      ${isProject(r) ? `<span class="pill">${r.progress}</span>` : ''}<span class="muted">${monthLabel(r.month)} · from ${esc(r.source || 'Manual')}</span>
+  const si = STAGES.indexOf(r.stage);
+  const steps = (isProject(r) ? PROGRESS : STAGES).map((st, i) => {
+    const cur = isProject(r) ? r.progress === st : r.stage === st;
+    const cls = cur ? (st === 'Lost' ? 'lost' : 'cur') : (!isProject(r) && st !== 'Lost' && r.stage !== 'Lost' && i < si ? 'past' : '');
+    return `<button class="${cls}" data-step="${st}" title="Set to ${st}">${st}</button>`;
+  }).join('');
+  d.innerHTML = `<div class="drawer-head tone-${isProject(r) ? PROG_TONE[r.progress || 'Yet to begin'] : STAGE_TONE[r.stage]}"><button class="ghost close" id="dClose">✕ Close</button>
+    <h1 style="padding-right:80px">${avatar(r.name)}${esc(r.name)}</h1>
+    <div class="row" style="margin-top:8px"><span class="pill ${stageCls(r.stage)}">${r.stage}</span>
+      ${isProject(r) ? `<span class="pill ${progCls(r.progress)}">${r.progress || 'Yet to begin'}</span>` : ''}<span class="muted">${monthLabel(r.month)} · from ${esc(r.source || 'Manual')}</span>
       <span class="spacer"></span><button id="dMove">Move month…</button></div>
+    <div class="stepper" id="dSteps" data-kind="${isProject(r) ? 'progress' : 'stage'}">${steps}</div></div>
     ${r.needsReview ? `<div class="callout"><b>Check this record</b>${esc(r.needsReview)}. <button class="ghost" id="dReviewed">Mark as checked</button></div>` : ''}
     <div class="grid2">
       ${f('name', 'Name / company')}${f('requirement', 'What they need')}
@@ -504,7 +619,8 @@ function renderDrawer() {
     </div>
 
     <h3>Payments</h3>
-    <div class="row" style="margin-bottom:8px"><span>Deal ${money(deal)}</span>·<span class="money-pos">Paid ${money(pd)}</span>·<span class="${deal - pd > 0 ? 'money-neg' : ''}">Balance ${money(deal - pd)}</span></div>
+    <div class="money-strip"><div><small>Deal</small><b>${money(deal)}</b></div><div><small>Paid</small><b class="money-pos">${money(pd)}</b></div><div><small>Balance</small><b class="${deal - pd > 0 ? 'money-neg' : ''}">${money(deal - pd)}</b></div></div>
+    ${deal ? `<div class="bar" style="margin:0 0 12px"><i style="width:${Math.min(100, (pd / deal) * 100)}%"></i></div>` : ''}
     ${(r.payments || []).length ? `<table><tbody>${r.payments.map((p) => `<tr><td>${p.date ? when(p.date) : '<span class="muted">date not recorded</span>'}</td><td class="num">${money(p.amount)}</td><td class="cell-muted">${esc(p.note || '')}</td><td style="width:30px"><button class="ghost danger" data-delpay="${p.id}">✕</button></td></tr>`).join('')}</tbody></table>` : ''}
     <div class="row" style="margin-top:8px"><input type="date" id="pDate" value="${today()}"><input type="number" id="pAmt" placeholder="Amount ₹" style="width:120px"><input id="pNote" placeholder="Note (e.g. advance, UPI)" style="flex:1"><button id="pAdd">Add payment</button></div>
 
@@ -523,6 +639,10 @@ function renderDrawer() {
   d.hidden = false;
 
   $('#dClose').onclick = closeDrawer;
+  d.querySelectorAll('[data-step]').forEach((b) => (b.onclick = () => {
+    const k = $('#dSteps').dataset.kind, v = b.dataset.step; if (r[k] === v) return;
+    setField(r, k, v); if (k === 'stage' && v === 'Won') celebrate(r.name); render();
+  }));
   $('#dMove').onclick = () => moveDialog([r]);
   if ($('#dReviewed')) $('#dReviewed').onclick = () => { delete r.needsReview; save(r); render(); };
   d.querySelectorAll('[data-f]').forEach((el) => el.addEventListener('change', () => {
@@ -530,7 +650,7 @@ function renderDrawer() {
     if (k === 'dealAmount') v = v === '' ? null : Number(v);
     if (k === 'name' && !v.trim()) { el.value = r.name; return; }
     if (!setField(r, k, v)) { el.value = r[k] ?? ''; return; }
-    if (k === 'stage' && v === 'Won') toast(`${r.name} is now a project`);
+    if (k === 'stage' && v === 'Won') celebrate(r.name);
     render();
   }));
   $('#pAdd').onclick = () => {
@@ -603,8 +723,8 @@ function renderCredentials() {
       Anyone with access to that sheet, its version history, or a downloaded copy can see them. For each row: save it in your password manager → change the password / regenerate the key → mark “In vault & rotated”. Then delete the Passwords columns and the Credentials tab from the sheet and clear its version history (or make a fresh copy without them).</div>
     <div class="callout info"><b>Why the tracker won't store passwords</b>
       If you type something that looks like a password, token or API key into any field, it is refused and you are asked to put it in your password manager. Record the vault item's name instead, e.g. <i>Bitwarden › Clients › Client name › Supabase</i>.</div>
-    <h2>Company accounts</h2>${credTable(all.filter((c) => !c.rid).sort(sort), null, true)}
-    <h2>Client logins</h2>${credTable(all.filter((c) => c.rid).sort(sort), null, true)}`;
+    <h2 style="--h:var(--c-violet)">Company accounts</h2>${credTable(all.filter((c) => !c.rid).sort(sort), null, true)}
+    <h2 style="--h:var(--c-pink)">Client logins</h2>${credTable(all.filter((c) => c.rid).sort(sort), null, true)}`;
   bindCredTable($('#main'));
 }
 
@@ -613,7 +733,7 @@ function editableTable({ title, sub, key, cols, blank, footer }) {
   const rows = db[key];
   $('#main').innerHTML = `<div class="row"><div><h1>${title}</h1><p class="sub">${sub}</p></div><span class="spacer"></span><button class="primary" id="addRow">+ Add row</button></div>
     <table id="et"><thead><tr>${cols.map((c) => `<th class="${c.type === 'number' ? 'num' : ''}" style="${c.w ? 'width:' + c.w : ''}">${c.label}</th>`).join('')}<th style="width:30px"></th></tr></thead><tbody>
-    ${rows.map((row) => `<tr data-id="${row.id}">${cols.map((c) => `<td>${
+    ${rows.map((row) => `<tr data-id="${row.id}" class="${row.done ? 'done' : ''}">${cols.map((c) => `<td>${
       c.type === 'select' ? `<select data-k="${c.key}">${c.options.map((o) => `<option ${o === row[c.key] ? 'selected' : ''}>${o}</option>`).join('')}</select>`
       : c.type === 'checkbox' ? `<input type="checkbox" data-k="${c.key}" ${row[c.key] ? 'checked' : ''} style="width:auto">`
       : `<input data-k="${c.key}" type="${c.type || 'text'}" value="${esc(row[c.key] ?? '')}" ${c.type === 'number' ? 'style="text-align:right"' : ''}>`}</td>`).join('')}
@@ -699,7 +819,7 @@ async function start(session) {
   const { data: allowed, error } = await sb.rpc('am_i_allowed');
   if (error || !allowed) { loginNotice = `${esc(me)} is not on the team list. Ask the owner to add it in Supabase (allowed_users).`; started = false; await sb.auth.signOut(); return; }
   $('#login').hidden = true; $('#app').hidden = false;
-  $('#who').textContent = me;
+  $('#who').textContent = me; $('#meAvatar').outerHTML = avatar(meName()).replace('class="avatar"', 'class="avatar" id="meAvatar"');
   setSaveState('Loading…');
   try {
     await loadAll();
@@ -714,6 +834,11 @@ async function start(session) {
 
 $('#signOut').onclick = async () => { if (dirty.size) await flush(); await sb.auth.signOut(); };
 $('#backup').onclick = downloadBackup;
+$('#themeBtn').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+document.addEventListener('keydown', (e) => {
+  if (e.key !== '/' || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || !db) return;
+  e.preventDefault(); if (ui.view !== 'leads') go('leads'); setTimeout(() => $('#search') && $('#search').focus(), 30);
+});
 $('#changePw').onclick = () => openModal(`<h2>Set a new password</h2><div class="field"><label>New password (at least 10 characters)</label><input id="newPw" type="password" autocomplete="new-password"></div>
   <p class="muted">Save it in your password manager.</p>`, () => {
   const pw = $('#newPw').value; if (pw.length < 10) { toast('Use at least 10 characters', true); return false; }

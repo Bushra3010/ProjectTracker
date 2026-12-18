@@ -10,6 +10,7 @@
   <link rel="apple-touch-icon" href="/Images/icon-512.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/theme.js"></script>
 </head>
 <body>
   <div id="login" class="login" hidden></div>
@@ -17,21 +18,20 @@
     <aside class="sidebar">
       <div class="brand"><img src="/Images/logo-wordmark.png" alt="Foundly" class="logo"><span>Tracker</span></div>
       <nav id="nav">
-        <a data-view="dashboard">Dashboard</a>
-        <a data-view="leads">Leads by month</a>
-        <a data-view="projects">Projects</a>
-        <a data-view="retainers">Monthly retainers</a>
-        <a data-view="marketing">Marketing</a>
-        <a data-view="expenses">Expenses</a>
-        <a data-view="todos">To-do</a>
-        <a data-view="credentials">Credentials <b id="credBadge" class="badge warn"></b></a>
+        <a data-view="dashboard"><span class="ico" style="--i:#d5fb74"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Dashboard</a>
+        <a data-view="leads"><span class="ico" style="--i:#5aa7f5"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="M8 15h.01M12 15h.01M16 15h.01"/></svg></span>Leads by month</a>
+        <a data-view="projects"><span class="ico" style="--i:#b3a4ff"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="5" height="18" rx="1.5"/><rect x="10" y="3" width="5" height="12" rx="1.5"/><rect x="17" y="3" width="4" height="8" rx="1.5"/></svg></span>Projects</a>
+        <a data-view="retainers"><span class="ico" style="--i:#3fd9b4"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M12 7v5l3 2"/></svg></span>Monthly retainers</a>
+        <a data-view="marketing"><span class="ico" style="--i:#f59ac0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg></span>Marketing</a>
+        <a data-view="expenses"><span class="ico" style="--i:#ff9a5c"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/></svg></span>Expenses</a>
+        <a data-view="todos"><span class="ico" style="--i:#ffc94a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></span>To-do</a>
+        <a data-view="credentials"><span class="ico" style="--i:#ff7b7c"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>Credentials <b id="credBadge" class="badge warn"></b></a>
       </nav>
       <div class="account">
         <div class="savestate" id="saveState"></div>
-        <div id="who" class="who"></div>
-        <button class="side-btn" id="backup">Download backup</button>
-        <button class="side-btn" id="changePw">Change password</button>
-        <button class="side-btn" id="signOut">Sign out</button>
+        <div class="me-chip"><span class="avatar" id="meAvatar"></span><div id="who" class="who"></div></div>
+        <div class="side-row"><button class="side-btn" id="backup">Download backup</button><button class="side-btn icon" id="themeBtn" title="Switch light / dark">◐</button></div>
+        <div class="side-row"><button class="side-btn" id="changePw">Change password</button><button class="side-btn" id="signOut">Sign out</button></div>
       </div>
     </aside>
     <main id="main"></main>
@@ -39,6 +39,7 @@
   <div id="drawer" class="drawer" hidden></div>
   <div id="modal" class="modal-back" hidden></div>
   <div id="toast" class="toast" hidden></div>
+  <div id="tip" class="tip" hidden></div>
   <script src="/config.js"></script>
   <script src="/vendor/supabase-2.120.1.js"></script>
   <script src="/app.js"></script>
