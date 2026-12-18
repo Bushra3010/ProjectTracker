@@ -6,6 +6,12 @@ const OPEN_STAGES = ['New', 'Contacted', 'Meeting', 'Proposal', 'Almost Done'];
 const PROGRESS = ['Yet to begin', 'In progress', 'Testing', 'Done', 'On hold'];
 const CRED_STATUS = ['Move to vault', 'In vault – rotate', 'In vault & rotated'];
 const CRED_DONE = 'In vault & rotated';
+// The three steps to secure a login that was exposed in the Google Sheet. Stored values stay the same; these are the labels shown.
+const CRED_STEP = {
+  'Move to vault': { n: 1, label: 'Not saved yet', tone: 'red', tip: 'The ID and password are not saved in the tracker yet. Add them with “+ Add ID & password”.' },
+  'In vault – rotate': { n: 2, label: 'Saved – change password', tone: 'orange', tip: 'Saved here, but it is still the old password that was in the Google Sheet. Change it on the website, then save the new one here.' },
+  'In vault & rotated': { n: 3, label: 'Done – password changed', tone: 'green', tip: 'Saved here and the password has been changed, so the copy in the Google Sheet is useless now.' },
+};
 
 // Same rules as the database trigger in supabase/schema.sql — passwords and keys never get stored here.
 const SECRET_PATTERNS = [
@@ -836,7 +842,7 @@ function credTable(list, r, showOwner = false, grouped = false) {
            <div class="pw"><span class="pw-k">PW</span>${c.enc ? `<code class="pw-val">••••••••••</code>
             <button class="ghost icon pwEye" title="Show password">${EYE}</button><button class="ghost icon pwCopy" title="Copy password">${COPY}</button>` : '<button class="linkish pwEdit">+ Add password</button>'}<button class="ghost icon pwEdit" title="Edit ID or password">✎</button></div>`
         : `<button class="pwAdd">+ Add ID &amp; password</button>`}${c.vaultItem ? `<div class="cell-muted">Also in: ${esc(c.vaultItem)}</div>` : ''}</td>
-      <td class="c-status" data-label="Status"><select class="cStatus">${CRED_STATUS.map((s) => `<option ${s === c.status ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+      <td class="c-status" data-label="Status"><select class="cStatus stageSel tone-${(CRED_STEP[c.status] || CRED_STEP['Move to vault']).tone}" title="${esc((CRED_STEP[c.status] || {}).tip || '')}">${CRED_STATUS.map((s) => `<option value="${s}" ${s === c.status ? 'selected' : ''}>${CRED_STEP[s].n} · ${CRED_STEP[s].label}</option>`).join('')}</select></td>
       <td class="c-del"><button class="ghost danger cDel" title="Remove">✕</button></td></tr>`).join('')}</tbody></table>`;
 }
 
@@ -857,7 +863,10 @@ function bindCredTable(root, _list, r) {
     tr.querySelectorAll('.pwEdit').forEach((b) => b.addEventListener('click', () => passwordDialog(find(), () => save(owner(find())))));
     tr.querySelector('.idCopy')?.addEventListener('click', async () => { try { await navigator.clipboard.writeText(find().ref.login); toast('ID copied'); } catch (e) { toast('Could not copy', true); } });
     tr.querySelector('.pwAdd')?.addEventListener('click', () => passwordDialog(find(), () => save(owner(find()))));
-    tr.querySelector('.cStatus').addEventListener('change', (e) => { const c = find(); c.ref.status = e.target.value; save(owner(c)); render(); });
+    tr.querySelector('.cStatus').addEventListener('change', (e) => {
+      const c = find(); c.ref.status = e.target.value; save(owner(c)); render();
+      toast(`${c.label}: ${CRED_STEP[c.ref.status].label}${c.ref.status === CRED_DONE ? ' ✓' : ''}`);
+    });
     tr.querySelector('.cDel').addEventListener('click', () => {
       const c = find(); if (!confirm(`Remove "${c.label}" from the checklist?`)) return;
       if (c.rid) { const rec = byId(c.rid); rec.credentials = rec.credentials.filter((x) => x.id !== id); save(rec); } else removeItem('accounts', c.ref);
@@ -908,7 +917,13 @@ async function passwordDialog(c, onSaved) {
   let current = '';
   if (c.ref.enc && vaultPass) { try { current = await decryptSecret(c.ref.enc, vaultPass); } catch (e) {} }
   const keepNote = c.ref.enc && locked;
-  openModal(`<h2>${c.ref.enc || c.ref.login ? 'Edit' : 'Add'} ID &amp; password</h2><p class="muted" style="margin:0 0 12px">${esc(c.owner)} · ${esc(c.label)}</p>
+  const projects = c.isNew ? db.records.filter(isProject).sort((a, b) => a.name.localeCompare(b.name)) : [];
+  openModal(`${c.isNew
+      ? `<h2>Add credential</h2>
+    <div class="grid2"><div class="field"><label>Client / project</label><select id="crOwner"><option value="">Choose…</option><option value="company">Foundly (company)</option>
+      <optgroup label="Projects">${projects.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</optgroup></select></div>
+    <div class="field"><label>Service / what it's for</label><input id="crLabel" autocomplete="off" placeholder="e.g. Supabase, Gmail, Play Console"></div></div>`
+      : `<h2>${c.ref.enc || c.ref.login ? 'Edit' : 'Add'} ID &amp; password</h2><p class="muted" style="margin:0 0 12px">${esc(c.owner)} · ${esc(c.label)}</p>`}
     <div class="field"><label>ID — username, email or phone you log in with</label><input id="pwLogin" autocomplete="off" placeholder="e.g. foundly.official@gmail.com" value="${esc(c.ref.login || '')}"></div>
     <div class="field"><label>Password for this ID</label><div class="pw-input"><input type="password" id="pwNew" autocomplete="off" value="${esc(current)}" placeholder="${keepNote ? 'Leave empty to keep the saved password' : 'Password, token or key'}"><button type="button" class="ghost icon" id="pwPeek" title="Show">${EYE}</button></div></div>
     ${locked ? `<div class="vault-box"><div class="vault-h">🔒 Team vault passphrase <span>${creating ? 'first time only' : 'needed to encrypt the password'}</span></div>
@@ -919,14 +934,27 @@ async function passwordDialog(c, onSaved) {
       ${creating ? '<div class="field"><label>Type the passphrase again</label><input type="password" id="vpass2" autocomplete="off"></div>' : ''}</div></div>` : ''}
     <p class="muted" style="font-size:12.5px;margin:6px 0 0">The ID is shown on the page; only the password is encrypted.${c.ref.enc && !locked ? ' Clear both fields and save to remove them.' : ''}</p>`, () => {
     const login = $('#pwLogin').value.trim(), pw = $('#pwNew').value;
+    let newOwner = null, newLabel = '';
+    if (c.isNew) {
+      newOwner = $('#crOwner').value; newLabel = capName($('#crLabel').value.trim());
+      if (!newOwner) { toast('Choose the client or project', true); $('#crOwner').focus(); return false; }
+      if (!newLabel) { toast('Say what the login is for, e.g. Supabase', true); $('#crLabel').focus(); return false; }
+      if (!guard(newLabel)) return false;
+    }
     const keep = !pw && c.ref.enc && !vaultPass; // locked + empty password = keep the saved one
     if (!login && (pw || keep)) { toast('Add the ID that goes with this password', true); $('#pwLogin').focus(); return false; }
     if (!guard(login)) return false;
     const finish = (enc) => {
+      if (c.isNew) c.ref = { id: uid(), label: newLabel, vaultItem: '', status: enc ? CRED_DONE : 'Move to vault', priority: 'normal', note: null };
       c.ref.login = login || null;
       if (enc) c.ref.enc = enc; else if (!keep) delete c.ref.enc;
       if (enc && c.ref.status === 'Move to vault') c.ref.status = 'In vault – rotate';
-      onSaved(); $('#modal').hidden = true; render(); toast(enc ? 'ID and password saved (password encrypted)' : login ? 'ID saved' : 'Removed');
+      if (c.isNew) {
+        if (newOwner === 'company') addItem('accounts', c.ref);
+        else { const rec = byId(newOwner); (rec.credentials = rec.credentials || []).push(c.ref); save(rec); }
+      } else onSaved();
+      $('#modal').hidden = true; render();
+      toast(c.isNew ? `${newLabel} added${enc ? ' (password encrypted)' : ''}` : enc ? 'ID and password saved (password encrypted)' : login ? 'ID saved' : 'Removed');
     };
     if (!pw) { finish(null); return false; }
     const go = (pass) => { $('#mOk').disabled = true; $('#mOk').textContent = 'Encrypting…'; encryptSecret(pw, pass).then(finish); };
@@ -945,142 +973,7 @@ async function passwordDialog(c, onSaved) {
     return false;
   }, 'Save');
   $('#pwPeek').onclick = () => { const i = $('#pwNew'); const show = i.type === 'password'; i.type = show ? 'text' : 'password'; $('#pwPeek').innerHTML = show ? EYE_OFF : EYE; };
-  setTimeout(() => $(c.ref.login ? '#pwNew' : '#pwLogin')?.focus(), 50);
-}
-
-// ---------- import passwords from the Google Sheet export (.xlsx) ----------
-// Runs entirely in this browser: the file is read here, each password is encrypted here with the
-// vault passphrase, and only the encrypted result is saved. Nothing readable leaves this computer.
-async function readXlsx(file) {
-  const buf = new Uint8Array(await file.arrayBuffer()), dv = new DataView(buf.buffer);
-  let eocd = -1; for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
-  if (eocd < 0) throw new Error('This is not an .xlsx file');
-  const files = {}; let p = dv.getUint32(eocd + 16, true);
-  for (let n = dv.getUint16(eocd + 10, true); n--;) {
-    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
-    files[new TextDecoder().decode(buf.subarray(p + 46, p + 46 + nl))] = { method, csize, off };
-    p += 46 + nl + xl + cl;
-  }
-  const text = async (name) => {
-    const f = files[name]; if (!f) return null;
-    const start = f.off + 30 + dv.getUint16(f.off + 26, true) + dv.getUint16(f.off + 28, true), raw = buf.subarray(start, start + f.csize);
-    if (f.method === 0) return new TextDecoder().decode(raw);
-    return await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
-  };
-  const xml = async (name) => { const t = await text(name); return t && new DOMParser().parseFromString(t, 'application/xml'); };
-  const tAll = (el) => [...el.getElementsByTagName('t')].map((t) => t.textContent).join('');
-  const ss = await xml('xl/sharedStrings.xml'); const shared = ss ? [...ss.getElementsByTagName('si')].map(tAll) : [];
-  const wb = await xml('xl/workbook.xml'), rels = await xml('xl/_rels/workbook.xml.rels');
-  const target = {}; [...rels.getElementsByTagName('Relationship')].forEach((r) => (target[r.getAttribute('Id')] = r.getAttribute('Target')));
-  const sheets = {};
-  for (const sh of wb.getElementsByTagName('sheet')) {
-    const rid = sh.getAttribute('r:id') || sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
-    let t = target[rid] || ''; t = t.startsWith('/') ? t.slice(1) : 'xl/' + t;
-    const doc = await xml(t); if (!doc) continue;
-    const rows = [];
-    for (const row of doc.getElementsByTagName('row')) {
-      const out = [];
-      for (const c of row.getElementsByTagName('c')) {
-        const col = c.getAttribute('r').replace(/\d+/g, '').split('').reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
-        const type = c.getAttribute('t'), v = c.getElementsByTagName('v')[0]?.textContent;
-        out[col] = type === 's' ? shared[+v] : type === 'inlineStr' ? tAll(c) : v ?? null;
-      }
-      rows[+row.getAttribute('r') - 1] = out;
-    }
-    sheets[sh.getAttribute('name')] = rows;
-  }
-  return sheets;
-}
-
-// Same service names the original import used to build the checklist (tools/import_xlsx.py).
-const SERVICE_RULES = [
-  [/live api key|key secret|razorpay|rzp_/, 'Razorpay live API keys'], [/vercel/, 'Vercel token'], [/supabase token/, 'Supabase access token'],
-  [/supabase/, 'Supabase database'], [/shiprocket/, 'Shiprocket login'], [/seed_admin/, 'App admin (seed) login'], [/seed_checker/, 'App checker (seed) login'],
-  [/crm/, 'CRM admin login'], [/erp/, 'ERP admin login'], [/admin/, 'Admin panel login'], [/gmail|e-?mail|@/, 'Client email account'], [/https?:\/\//, null],
-];
-const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-// Split a lead's password cells into one block of text per service.
-function serviceBlocks(cells) {
-  const blocks = new Map(); let cur = null;
-  for (const cell of cells) {
-    if (cell == null || !String(cell).trim()) continue;
-    cur = null; // each cell starts fresh
-    for (const line of String(cell).split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const rule = SERVICE_RULES.find(([re]) => re.test(line.toLowerCase()));
-      if (rule && rule[1]) cur = rule[1];
-      const key = cur || 'Other login details';
-      blocks.set(key, (blocks.has(key) ? blocks.get(key) + '\n' : '') + line.trim());
-    }
-  }
-  return blocks;
-}
-
-function sheetSecrets(sheets) {
-  const found = []; // { owner, label, text, login?, sheet }
-  for (const name of ['Leads Confirmed nov', 'Leads Confirmed dec', 'Bulk Leads']) {
-    const rows = sheets[name] || []; const [a, b] = name === 'Bulk Leads' ? [7, 10] : [8, 12];
-    rows.forEach((row, i) => {
-      if (!row || i === 0 || !row[0] || !String(row[0]).trim()) return;
-      for (const [label, text] of serviceBlocks(row.slice(a, b))) found.push({ owner: String(row[0]).trim(), label, text, sheet: `${name} row ${i + 1}` });
-    });
-  }
-  // Credentials sheet: a heading row (name in column A only), then rows like "ID | value" and "Password | value".
-  let cur = null;
-  (sheets['Credentials'] || []).forEach((row, i) => {
-    const k = row && row[0] != null ? String(row[0]).trim() : '', v = row && row[1] != null ? String(row[1]).trim() : '';
-    if (k && !v && !['id', 'password'].includes(k.toLowerCase())) { cur = { owner: 'Foundly (company)', label: k, lines: [], login: null, sheet: `Credentials row ${i + 1}` }; found.push(cur); return; }
-    if (!cur || (!k && !v)) return;
-    if (k.toLowerCase() === 'id' && !cur.login) cur.login = v;
-    cur.lines.push(k ? `${k}: ${v}` : v);
-  });
-  found.forEach((f) => { if (f.lines) { f.text = f.lines.join('\n'); delete f.lines; } });
-  return found.filter((f) => f.text);
-}
-
-async function importPasswords(file) {
-  let sheets; try { sheets = await readXlsx(file); } catch (e) { toast('Could not read that file: ' + e.message, true); return; }
-  const found = sheetSecrets(sheets);
-  if (!found.length) { toast('No passwords found in that file — is it the Foundly sheet export?', true); return; }
-  const creds = allCreds();
-  const recFor = (owner) => db.records.find((r) => normKey(r.name) === normKey(owner)) || db.records.find((r) => normKey(r.name).startsWith(normKey(owner)));
-  const plan = found.map((f, i) => {
-    const target = f.owner === 'Foundly (company)'
-      ? creds.find((c) => !c.rid && normKey(c.label) === normKey(f.label))
-      : (() => { const r = recFor(f.owner); return r ? { rec: r, cred: (r.credentials || []).find((c) => c.label === f.label) } : null; })();
-    const rec = target && target.rec, cred = target && (target.cred !== undefined ? target.cred : target.ref);
-    const lines = f.text.split('\n').length;
-    return { i, ...f, rec, cred, lines, ok: !!(rec || cred), has: !!(cred && cred.enc) };
-  });
-  const ready = plan.filter((x) => x.ok);
-  const row = (x) => `<label class="imp-row ${x.ok ? '' : 'off'}"><input type="checkbox" data-i="${x.i}" ${x.ok && !x.has ? 'checked' : ''} ${x.ok ? '' : 'disabled'}>
-    <span class="imp-who"><b>${esc(x.rec ? x.rec.name : x.owner)}</b> · ${esc(x.label)}${x.cred ? '' : x.ok ? ' <span class="pill Contacted">new entry</span>' : ''}${x.has ? ' <span class="pill AlmostDone">replaces saved</span>' : ''}</span>
-    <span class="imp-meta">•••••• ${x.lines} line${x.lines === 1 ? '' : 's'}${x.ok ? '' : ' · client not found'}</span></label>`;
-  openModal(`<h2>Import passwords from Excel</h2>
-    <p class="muted" style="margin:0 0 10px">Found <b>${found.length}</b> saved logins in <b>${esc(file.name)}</b>. Each one is matched to its client and service below — values stay hidden. Everything is encrypted in this browser before it is saved.</p>
-    <div class="imp-list">${plan.map(row).join('')}</div>
-    <p class="muted" style="font-size:12.5px;margin:10px 0 0">${ready.length} matched. Lines from one service are kept together, so after importing, open each with the eye to check it.</p>`, () => {
-    const picked = [...document.querySelectorAll('.imp-list input:checked')].map((c) => plan[+c.dataset.i]);
-    if (!picked.length) { toast('Nothing selected', true); return false; }
-    $('#mOk').disabled = true; $('#mOk').textContent = 'Encrypting…';
-    (async () => {
-      const touched = new Set();
-      for (const x of picked) {
-        const enc = await encryptSecret(x.text, vaultPass);
-        let c = x.cred;
-        if (!c) { c = { id: uid(), label: x.label, vaultItem: '', status: 'Move to vault', rotate: true, priority: 'high', note: `Imported from the "${x.sheet.replace(/ row \d+$/, '')}" sheet.` }; x.rec.credentials = x.rec.credentials || []; x.rec.credentials.push(c); }
-        c.enc = enc; if (x.login && !c.login && !looksSecret(x.login)) c.login = x.login;
-        if (c.status === 'Move to vault') c.status = 'In vault – rotate';
-        touched.add(x.rec || c);
-      }
-      touched.forEach((o) => save(o));
-      $('#modal').hidden = true; render(); toast(`🔒 ${picked.length} passwords imported and encrypted`);
-    })().catch((e) => { toast('Import stopped: ' + e.message, true); $('#mOk').disabled = false; $('#mOk').textContent = 'Import'; });
-    return false;
-  }, `Import ${ready.filter((x) => !x.has).length}`);
-  $('.modal').classList.add('wide');
-  const sync = () => { $('#mOk').textContent = `Import ${document.querySelectorAll('.imp-list input:checked').length}`; };
-  document.querySelectorAll('.imp-list input').forEach((c) => c.addEventListener('change', sync));
+  setTimeout(() => $(c.isNew ? '#crOwner' : c.ref.login ? '#pwNew' : '#pwLogin')?.focus(), 50);
 }
 
 function renderCredentials() {
@@ -1089,12 +982,13 @@ function renderCredentials() {
   const sort = (a, b) => (a.priority === 'high' ? 0 : 1) - (b.priority === 'high' ? 0 : 1) || a.owner.localeCompare(b.owner);
   $('#main').innerHTML = `
     <div class="row"><div><h1>Credentials</h1><p class="sub">Every login the business holds. Passwords are saved encrypted. Click the eye to see one.</p></div><span class="spacer"></span>
-      <button class="primary" id="impPw">Import passwords from Excel</button><input type="file" id="impFile" accept=".xlsx" hidden></div>
+      <button class="primary" id="addCred">+ Add credential</button></div>
     <div class="callout"><b>${todo.length} of ${all.length} logins still need securing</b>
-      These were typed in plain text into the Google Sheet (client Gmail, Supabase, admin panels, Razorpay <i>live</i> keys, Vercel and Supabase tokens, and Foundly's own mail and Instagram).
-      Anyone with access to that sheet, its version history, or a downloaded copy can see them. For each row: save it in your password manager → change the password / regenerate the key → mark “In vault & rotated”. Then delete the Passwords columns and the Credentials tab from the sheet and clear its version history (or make a fresh copy without them).</div>
+      These passwords were typed in plain text into the Google Sheet, so anyone who saw the sheet may know them. The <span class="kw">Status</span> column tracks each login through three steps — it is a checklist for you two and doesn't change anything on the client's account:
+      <div class="steps">${CRED_STATUS.map((st) => { const d = CRED_STEP[st], n = all.filter((c) => (c.status || 'Move to vault') === st).length; return `<div class="step tone-${d.tone}"><span class="n">${d.n}</span><div><b>${d.label}</b> <span class="cnt">${n}</span><div>${d.tip}</div></div></div>`; }).join('')}</div>
+      When every login is on step 3, delete the passwords from the Google Sheet and clear its version history.</div>
     <div class="callout info"><div class="row" style="align-items:flex-start"><div style="flex:1"><b>Passwords are encrypted</b>
-      Click <span class="kw">+ Add ID &amp; password</span> to save a login, and the <span class="kw">eye</span> to see it. Each password is encrypted in your browser with the team's vault passphrase before it is saved, so the database only ever holds scrambled text. Other fields still refuse anything that looks like a password.</div>
+      Click <span class="kw">+ Add credential</span> for a new login, <span class="kw">+ Add ID &amp; password</span> to fill one in, and the <span class="kw">eye</span> to see it. Each password is encrypted in your browser with the team's vault passphrase before it is saved, so the database only ever holds scrambled text. Other fields still refuse anything that looks like a password.</div>
       <button id="lockVault" ${vaultPass ? '' : 'hidden'}>Lock passwords</button></div></div>
     <h2 style="--h:var(--c-violet)">Company accounts</h2>${credTable(all.filter((c) => !c.rid).sort(sort), null, true)}
     <div class="row" style="margin-top:28px;margin-bottom:12px;align-items:center"><h2 style="--h:var(--c-pink);margin:0">Client logins <span class="muted" style="font-size:13px;font-weight:500">· by project</span></h2><span class="spacer"></span>
@@ -1117,8 +1011,7 @@ function renderCredentials() {
   $('#credSearch').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ui.credSearch = ''; filterCreds(); } });
   filterCreds();
   document.querySelectorAll('.cred-grp [data-open]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); openDrawer(a.dataset.open); }));
-  $('#impPw').addEventListener('click', async () => { if (await unlockVault()) $('#impFile').click(); });
-  $('#impFile').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importPasswords(f); });
+  $('#addCred').addEventListener('click', () => passwordDialog({ isNew: true, ref: {}, owner: '', label: '' }));
 }
 
 // ---------- simple editable tables ----------
