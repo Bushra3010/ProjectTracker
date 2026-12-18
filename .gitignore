@@ -1,0 +1,10 @@
+# Client data stays off git.
+data/
+*.xlsx
+node_modules/
+.wrangler/
+# Internal security audit — names clients whose logins were exposed. Keep it off GitHub.
+CREDENTIALS-SECURITY.md
+# Local editor/preview settings
+.claude/
+.DS_Store

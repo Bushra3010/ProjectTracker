@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Foundly Tracker</title>
+  <meta name="theme-color" content="#20221e">
+  <link rel="icon" type="image/png" sizes="192x192" href="/Images/icon-192.png">
+  <link rel="apple-touch-icon" href="/Images/icon-512.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="login" class="login" hidden></div>
+  <div id="app" class="app" hidden>
+    <aside class="sidebar">
+      <div class="brand"><img src="/Images/logo-wordmark.png" alt="Foundly" class="logo"><span>Tracker</span></div>
+      <nav id="nav">
+        <a data-view="dashboard">Dashboard</a>
+        <a data-view="leads">Leads by month</a>
+        <a data-view="projects">Projects</a>
+        <a data-view="retainers">Monthly retainers</a>
+        <a data-view="marketing">Marketing</a>
+        <a data-view="expenses">Expenses</a>
+        <a data-view="todos">To-do</a>
+        <a data-view="credentials">Credentials <b id="credBadge" class="badge warn"></b></a>
+      </nav>
+      <div class="account">
+        <div class="savestate" id="saveState"></div>
+        <div id="who" class="who"></div>
+        <button class="side-btn" id="backup">Download backup</button>
+        <button class="side-btn" id="changePw">Change password</button>
+        <button class="side-btn" id="signOut">Sign out</button>
+      </div>
+    </aside>
+    <main id="main"></main>
+  </div>
+  <div id="drawer" class="drawer" hidden></div>
+  <div id="modal" class="modal-back" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+  <script src="/config.js"></script>
+  <script src="/vendor/supabase-2.120.1.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
