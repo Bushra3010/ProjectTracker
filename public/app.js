@@ -6,12 +6,6 @@ const OPEN_STAGES = ['New', 'Contacted', 'Meeting', 'Proposal', 'Almost Done'];
 const PROGRESS = ['Yet to begin', 'In progress', 'Testing', 'Done', 'On hold'];
 const CRED_STATUS = ['Move to vault', 'In vault – rotate', 'In vault & rotated'];
 const CRED_DONE = 'In vault & rotated';
-// The three steps to secure a login that was exposed in the Google Sheet. Stored values stay the same; these are the labels shown.
-const CRED_STEP = {
-  'Move to vault': { n: 1, label: 'Not saved yet', tone: 'red', tip: 'The ID and password are not saved in the tracker yet. Add them with “+ Add ID & password”.' },
-  'In vault – rotate': { n: 2, label: 'Saved – change password', tone: 'orange', tip: 'Saved here, but it is still the old password that was in the Google Sheet. Change it on the website, then save the new one here.' },
-  'In vault & rotated': { n: 3, label: 'Done – password changed', tone: 'green', tip: 'Saved here and the password has been changed, so the copy in the Google Sheet is useless now.' },
-};
 
 // Same rules as the database trigger in supabase/schema.sql — passwords and keys never get stored here.
 const SECRET_PATTERNS = [
@@ -353,7 +347,7 @@ function render() {
   $('#mTitle').textContent = navLink ? navLink.textContent.trim().replace(/\s*\d+$/, '') : 'Dashboard';
   $('#mMore').classList.toggle('active', !['dashboard', 'leads', 'projects', 'todos'].includes(ui.view));
   document.body.classList.remove('menu-open');
-  const open = allCreds().filter((c) => c.status !== CRED_DONE).length;
+  const open = allCreds().filter((c) => !c.enc).length;
   $('#credBadge').textContent = open || '';
   const views = { dashboard: renderDashboard, leads: renderLeads, projects: renderProjects, retainers: renderRetainers, marketing: renderMarketing, expenses: renderExpenses, todos: renderTodos, credentials: renderCredentials, apps: renderApps };
   const fresh = ui.lastView !== ui.view; ui.lastView = ui.view;
@@ -449,7 +443,7 @@ function renderDashboard() {
       ${stat('Outstanding', dealTotal - collected, 'still to be paid on projects', { tone: 'orange', icon: 'wallet', fmt: 'money', go: 'projects' })}
       ${stat('Monthly recurring', retainerTotal + appsMonthly, `Retainers ${moneyShort(retainerTotal)} · Play Store ${moneyShort(appsMonthly)}`, { tone: 'pink', icon: 'repeat', fmt: 'money', go: 'retainers' })}
       ${stat('Follow-ups due', due.length, due.length ? 'see the list below' : 'all clear', { tone: 'yellow', icon: 'bell' })}
-      ${stat('Logins to secure', allCreds().filter((c) => c.status !== CRED_DONE).length, 'see Credentials', { tone: 'red', icon: 'lock', go: 'credentials' })}
+      ${stat('Logins without password', allCreds().filter((c) => !c.enc).length, 'see Credentials', { tone: 'red', icon: 'lock', go: 'credentials' })}
     </div>
     <div class="dash-grid">
       <div class="card"><div class="panel-title"><b>Pipeline</b><span>leads in each stage, all months</span></div><div class="funnel">${funnel}</div></div>
@@ -827,22 +821,21 @@ function allCreds() {
 // grouped = client logins: one heading per project, its logins listed underneath
 function credTable(list, r, showOwner = false, grouped = false) {
   if (!list.length) return '<p class="muted">None recorded.</p>';
-  const cols = (showOwner && !grouped ? 1 : 0) + 4;
+  const cols = (showOwner && !grouped ? 1 : 0) + 3;
   const head = (c, i) => {
     if (!grouped || (i > 0 && list[i - 1].rid === c.rid)) return '';
     const mine = list.filter((x) => x.rid === c.rid), saved = mine.filter((x) => x.enc).length;
     return `<tr class="cred-grp" data-grp="${c.rid}" data-q="${esc((c.owner + ' ' + mine.map((x) => x.label + ' ' + (x.login || '')).join(' ')).toLowerCase())}"><td colspan="${cols}"><div class="namecell">${avatar(c.owner)}<div><a href="#" data-open="${c.rid}"><b>${esc(c.owner)}</b></a>
       <div class="cell-muted">${mine.length} login${mine.length === 1 ? '' : 's'} · ${saved} password${saved === 1 ? '' : 's'} saved</div></div></div></td></tr>`;
   };
-  return `<table class="credTable ${grouped ? 'grouped' : ''}"><thead><tr>${showOwner && !grouped ? '<th>Client</th>' : ''}<th>Service</th><th>ID &amp; password</th><th style="width:170px">Status</th><th></th></tr></thead><tbody>
+  return `<table class="credTable ${grouped ? 'grouped' : ''}"><thead><tr>${showOwner && !grouped ? '<th>Client</th>' : ''}<th>Service</th><th>ID &amp; password</th><th></th></tr></thead><tbody>
     ${list.map((c, i) => `${head(c, i)}<tr data-cid="${c.id}" ${grouped ? `data-grp="${c.rid}"` : ''}>${showOwner && !grouped ? `<td class="c-owner">${c.rid ? `<a href="#" data-open="${c.rid}">${esc(c.owner)}</a>` : esc(c.owner)}</td>` : ''}
-      <td class="c-label">${esc(c.label)}${c.priority === 'high' && c.status !== CRED_DONE ? ' <span class="pill AlmostDone">rotate first</span>' : ''}${c.note ? `<div class="cell-muted">${esc(c.note)}</div>` : ''}</td>
+      <td class="c-label">${esc(c.label)}${c.note ? `<div class="cell-muted">${esc(c.note)}</div>` : ''}</td>
       <td class="c-pw" data-label="ID & password">${c.enc || c.login
         ? `<div class="pw-id"><span class="pw-k">ID</span>${c.login ? `<span class="pw-login" title="${esc(c.login)}">${esc(c.login)}</span><button class="ghost icon idCopy" title="Copy ID">${COPY}</button>` : '<button class="linkish pwEdit">+ Add ID</button>'}</div>
            <div class="pw"><span class="pw-k">PW</span>${c.enc ? `<code class="pw-val">••••••••••</code>
             <button class="ghost icon pwEye" title="Show password">${EYE}</button><button class="ghost icon pwCopy" title="Copy password">${COPY}</button>` : '<button class="linkish pwEdit">+ Add password</button>'}<button class="ghost icon pwEdit" title="Edit ID or password">✎</button></div>`
         : `<button class="pwAdd">+ Add ID &amp; password</button>`}${c.vaultItem ? `<div class="cell-muted">Also in: ${esc(c.vaultItem)}</div>` : ''}</td>
-      <td class="c-status" data-label="Status"><select class="cStatus stageSel tone-${(CRED_STEP[c.status] || CRED_STEP['Move to vault']).tone}" title="${esc((CRED_STEP[c.status] || {}).tip || '')}">${CRED_STATUS.map((s) => `<option value="${s}" ${s === c.status ? 'selected' : ''}>${CRED_STEP[s].n} · ${CRED_STEP[s].label}</option>`).join('')}</select></td>
       <td class="c-del"><button class="ghost danger cDel" title="Remove">✕</button></td></tr>`).join('')}</tbody></table>`;
 }
 
@@ -863,10 +856,6 @@ function bindCredTable(root, _list, r) {
     tr.querySelectorAll('.pwEdit').forEach((b) => b.addEventListener('click', () => passwordDialog(find(), () => save(owner(find())))));
     tr.querySelector('.idCopy')?.addEventListener('click', async () => { try { await navigator.clipboard.writeText(find().ref.login); toast('ID copied'); } catch (e) { toast('Could not copy', true); } });
     tr.querySelector('.pwAdd')?.addEventListener('click', () => passwordDialog(find(), () => save(owner(find()))));
-    tr.querySelector('.cStatus').addEventListener('change', (e) => {
-      const c = find(); c.ref.status = e.target.value; save(owner(c)); render();
-      toast(`${c.label}: ${CRED_STEP[c.ref.status].label}${c.ref.status === CRED_DONE ? ' ✓' : ''}`);
-    });
     tr.querySelector('.cDel').addEventListener('click', () => {
       const c = find(); if (!confirm(`Remove "${c.label}" from the checklist?`)) return;
       if (c.rid) { const rec = byId(c.rid); rec.credentials = rec.credentials.filter((x) => x.id !== id); save(rec); } else removeItem('accounts', c.ref);
@@ -890,7 +879,7 @@ function unlockVault() {
     let done = false; const finish = (v) => { if (!done) { done = true; resolve(v); } };
     openModal(sample
       ? `<h2>Unlock passwords</h2><p class="muted" style="margin:0 0 12px">Enter the vault passphrase your team uses. It stays in this tab only and locks again after 15 minutes, on sign-out, or when you close the tab.</p>
-         <div class="field"><label>Vault passphrase</label><input type="password" id="vpass" autocomplete="off"></div>`
+         <div class="field"><label>Vault passphrase</label><input type="password" id="vpass" autocomplete="new-password"></div>`
       : `<h2>Create the vault passphrase</h2><p class="muted" style="margin:0 0 12px">This is not a login password. It's one master passphrase for the tracker. Passwords are encrypted with this passphrase before they are saved, so nobody can read them without it — not even someone with access to the database. <b>Share it with your partner in person or by phone, not in chat or email.</b> If it's lost, saved passwords can't be recovered.</p>
          <div class="field"><label>New vault passphrase (at least 10 characters)</label><input type="password" id="vpass" autocomplete="new-password"></div>
          <div class="field"><label>Type it again</label><input type="password" id="vpass2" autocomplete="new-password"></div>`,
@@ -924,14 +913,14 @@ async function passwordDialog(c, onSaved) {
       <optgroup label="Projects">${projects.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</optgroup></select></div>
     <div class="field"><label>Service / what it's for</label><input id="crLabel" autocomplete="off" placeholder="e.g. Supabase, Gmail, Play Console"></div></div>`
       : `<h2>${c.ref.enc || c.ref.login ? 'Edit' : 'Add'} ID &amp; password</h2><p class="muted" style="margin:0 0 12px">${esc(c.owner)} · ${esc(c.label)}</p>`}
-    <div class="field"><label>ID — username, email or phone you log in with</label><input id="pwLogin" autocomplete="off" placeholder="e.g. foundly.official@gmail.com" value="${esc(c.ref.login || '')}"></div>
-    <div class="field"><label>Password for this ID</label><div class="pw-input"><input type="password" id="pwNew" autocomplete="off" value="${esc(current)}" placeholder="${keepNote ? 'Leave empty to keep the saved password' : 'Password, token or key'}"><button type="button" class="ghost icon" id="pwPeek" title="Show">${EYE}</button></div></div>
+    <div class="field"><label>ID — username, email or phone you log in with</label><input id="pwLogin" name="cred-id" autocomplete="off" data-lpignore="true" data-1p-ignore placeholder="e.g. foundly.official@gmail.com" value="${esc(c.ref.login || '')}"></div>
+    <div class="field"><label>Password for this ID</label><div class="pw-input"><input type="password" id="pwNew" autocomplete="new-password" value="${esc(current)}" placeholder="${keepNote ? 'Leave empty to keep the saved password' : 'Password, token or key'}"><button type="button" class="ghost icon" id="pwPeek" title="Show">${EYE}</button></div></div>
     ${locked ? `<div class="vault-box"><div class="vault-h">🔒 Team vault passphrase <span>${creating ? 'first time only' : 'needed to encrypt the password'}</span></div>
       <p>${creating
         ? 'This is <b>not</b> the password above. It is one master passphrase you choose now; it locks every saved password so nobody can read them from the database. You\u2019ll type it once per session. Share it with your partner in person or by phone. If it is lost, saved passwords can\u2019t be recovered.'
         : 'This is <b>not</b> the password above — it\u2019s the master passphrase your team chose for the tracker. You only enter it once per session.'}</p>
-      <div class="grid2"><div class="field ${creating ? '' : 'full'}"><label>${creating ? 'Choose a passphrase (10+ characters)' : 'Vault passphrase'}</label><input type="password" id="vpass" autocomplete="off"></div>
-      ${creating ? '<div class="field"><label>Type the passphrase again</label><input type="password" id="vpass2" autocomplete="off"></div>' : ''}</div></div>` : ''}
+      <div class="grid2"><div class="field ${creating ? '' : 'full'}"><label>${creating ? 'Choose a passphrase (10+ characters)' : 'Vault passphrase'}</label><input type="password" id="vpass" autocomplete="new-password"></div>
+      ${creating ? '<div class="field"><label>Type the passphrase again</label><input type="password" id="vpass2" autocomplete="new-password"></div>' : ''}</div></div>` : ''}
     <p class="muted" style="font-size:12.5px;margin:6px 0 0">The ID is shown on the page; only the password is encrypted.${c.ref.enc && !locked ? ' Clear both fields and save to remove them.' : ''}</p>`, () => {
     const login = $('#pwLogin').value.trim(), pw = $('#pwNew').value;
     let newOwner = null, newLabel = '';
@@ -978,21 +967,19 @@ async function passwordDialog(c, onSaved) {
 
 function renderCredentials() {
   const all = allCreds();
-  const todo = all.filter((c) => c.status !== CRED_DONE);
+  const todo = all.filter((c) => !c.enc);
   const sort = (a, b) => (a.priority === 'high' ? 0 : 1) - (b.priority === 'high' ? 0 : 1) || a.owner.localeCompare(b.owner);
   $('#main').innerHTML = `
     <div class="row"><div><h1>Credentials</h1><p class="sub">Every login the business holds. Passwords are saved encrypted. Click the eye to see one.</p></div><span class="spacer"></span>
       <button class="primary" id="addCred">+ Add credential</button></div>
-    <div class="callout"><b>${todo.length} of ${all.length} logins still need securing</b>
-      These passwords were typed in plain text into the Google Sheet, so anyone who saw the sheet may know them. The <span class="kw">Status</span> column tracks each login through three steps — it is a checklist for you two and doesn't change anything on the client's account:
-      <div class="steps">${CRED_STATUS.map((st) => { const d = CRED_STEP[st], n = all.filter((c) => (c.status || 'Move to vault') === st).length; return `<div class="step tone-${d.tone}"><span class="n">${d.n}</span><div><b>${d.label}</b> <span class="cnt">${n}</span><div>${d.tip}</div></div></div>`; }).join('')}</div>
-      When every login is on step 3, delete the passwords from the Google Sheet and clear its version history.</div>
+    ${todo.length ? `<div class="callout"><b>${todo.length} of ${all.length} logins have no password saved yet</b>
+      Click <span class="kw">+ Add ID &amp; password</span> on each one. Passwords that were typed into the Google Sheet are still visible there, so once they're saved here, delete them from the sheet and clear its version history.</div>` : ''}
     <div class="callout info"><div class="row" style="align-items:flex-start"><div style="flex:1"><b>Passwords are encrypted</b>
       Click <span class="kw">+ Add credential</span> for a new login, <span class="kw">+ Add ID &amp; password</span> to fill one in, and the <span class="kw">eye</span> to see it. Each password is encrypted in your browser with the team's vault passphrase before it is saved, so the database only ever holds scrambled text. Other fields still refuse anything that looks like a password.</div>
       <button id="lockVault" ${vaultPass ? '' : 'hidden'}>Lock passwords</button></div></div>
     <h2 style="--h:var(--c-violet)">Company accounts</h2>${credTable(all.filter((c) => !c.rid).sort(sort), null, true)}
     <div class="row" style="margin-top:28px;margin-bottom:12px;align-items:center"><h2 style="--h:var(--c-pink);margin:0">Client logins <span class="muted" style="font-size:13px;font-weight:500">· by project</span></h2><span class="spacer"></span>
-      <label class="search"><input id="credSearch" type="search" placeholder="Search client, service or ID…" value="${esc(ui.credSearch || '')}" autocomplete="off"></label></div>
+      <label class="search"><input id="credSearch" type="search" name="cred-filter" role="searchbox" placeholder="Search client, service or ID…" value="${esc(ui.credSearch || '')}" autocomplete="off" data-lpignore="true" data-1p-ignore></label></div>
     <p class="muted" id="credNone" hidden style="padding:18px;text-align:center">No client matches “<span></span>”.</p>${credTable(all.filter((c) => c.rid).sort((a, b) => a.owner.localeCompare(b.owner) || (a.rid < b.rid ? -1 : a.rid > b.rid ? 1 : 0) || sort(a, b)), null, true, true)}`;
   bindCredTable($('#main'));
   $('#lockVault')?.addEventListener('click', () => { lockVault(); toast('Passwords locked'); });
@@ -1007,7 +994,13 @@ function renderCredentials() {
     const none = $('#credNone'); none.hidden = shown > 0; none.querySelector('span').textContent = ui.credSearch || '';
     const t = document.querySelector('.credTable.grouped'); if (t) t.hidden = shown === 0;
   };
-  $('#credSearch').addEventListener('input', (e) => { ui.credSearch = e.target.value; filterCreds(); });
+  // Ignore text the browser fills in by itself (e.g. a saved email) — only typing, pasting or clearing counts.
+  let typed = false;
+  ['keydown', 'paste', 'cut', 'drop'].forEach((ev) => $('#credSearch').addEventListener(ev, () => (typed = true)));
+  $('#credSearch').addEventListener('input', (e) => {
+    if (!typed && e.target.value) { e.target.value = ui.credSearch || ''; return; }
+    typed = false; ui.credSearch = e.target.value; filterCreds();
+  });
   $('#credSearch').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ui.credSearch = ''; filterCreds(); } });
   filterCreds();
   document.querySelectorAll('.cred-grp [data-open]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); openDrawer(a.dataset.open); }));
@@ -1289,9 +1282,13 @@ function appDialog(a) {
 // ---------- modal ----------
 function openModal(html, onOk, okLabel = 'OK') {
   const m = $('#modal');
-  m.innerHTML = `<div class="modal">${html}<div class="row" style="margin-top:16px;justify-content:flex-end"><button id="mCancel">Cancel</button><button class="primary" id="mOk">${okLabel}</button></div></div>`;
+  // Each pop-up is its own <form>, so Chrome's password manager only looks inside it. Pop-ups with a
+  // password box get a hidden "username" so Chrome never pairs it with the page's search box.
+  const trap = html.includes('type="password"') ? '<input class="ac-trap" type="text" name="username" autocomplete="username" value="Foundly tracker vault" tabindex="-1" aria-hidden="true">' : '';
+  m.innerHTML = `<form class="modal" autocomplete="off">${trap}${html}<div class="row" style="margin-top:16px;justify-content:flex-end"><button type="button" id="mCancel">Cancel</button><button type="button" class="primary" id="mOk">${okLabel}</button></div></form>`;
+  m.querySelector('form').addEventListener('submit', (e) => e.preventDefault());
   m.hidden = false;
-  const first = m.querySelector('input'); if (first) first.focus();
+  const first = m.querySelector('input:not(.ac-trap)'); if (first) first.focus();
   $('#mCancel').onclick = () => (m.hidden = true);
   m.onclick = (e) => { if (e.target === m) m.hidden = true; };
   $('#mOk').onclick = () => { if (onOk() !== false) { m.hidden = true; render(); } };
