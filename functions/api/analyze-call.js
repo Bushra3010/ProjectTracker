@@ -9,9 +9,8 @@
 //   ANTHROPIC_API_KEY   Claude API key (Claude Console → API keys). Secret.
 //   SUPABASE_URL        optional; defaults to the tracker's own database below
 
-import Anthropic from '@anthropic-ai/sdk';
-import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
-import { z } from 'zod';
+// Anthropic's official SDK and zod, packed into one file so Cloudflare installs nothing (tools/build-claude-sdk.sh).
+import { Anthropic, betaZodOutputFormat, z } from '../../lib/vendor/claude-sdk.js';
 import { SERVICES, FALLBACK } from '../../lib/leadbot-config.js';
 
 // Public values, the same as public/config.js (the publishable key is meant to be public).

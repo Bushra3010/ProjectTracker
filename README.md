@@ -13,6 +13,7 @@ The tracker is a website hosted on **Cloudflare Pages**. Its data and logins are
 | `public/` | The website itself. Cloudflare redeploys it on every push to `main`. |
 | `functions/api/meta-webhook.js` | Lead bot: Meta form and WhatsApp leads go into the tracker and get an instant WhatsApp. Runs on Cloudflare. Setup: `LEAD-BOT-SETUP.md`. |
 | `functions/api/analyze-call.js` | Call analysis: Claude reads a pasted call transcript and rates the lead. Needs `ANTHROPIC_API_KEY` in Cloudflare (see `LEAD-BOT-SETUP.md`). |
+| `lib/vendor/claude-sdk.js` | Anthropic's official SDK and zod packed into one file, so Cloudflare needs nothing installed. Rebuild with `sh tools/build-claude-sdk.sh`. |
 | `lib/leadbot-config.js` | Lead bot settings: which keywords mean which service, and which WhatsApp template each service gets. |
 | `public/config.js` | Your Supabase address and public key. |
 | `supabase/schema.sql` | Sets up the database tables and access rules. Run it once in Supabase. |

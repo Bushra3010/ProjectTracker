@@ -7,9 +7,5 @@
     "start": "node server.js",
     "mock": "MOCK=1 PORT=4546 node server.js",
     "deploy": "npx wrangler@4 pages deploy public --project-name foundly-tracker --branch main"
-  },
-  "dependencies": {
-    "@anthropic-ai/sdk": "^1.23.0",
-    "zod": "^4.6.7"
   }
 }
