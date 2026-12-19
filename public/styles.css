@@ -581,3 +581,13 @@ body { overflow-wrap: break-word; }
 .pcard .name > span { min-width: 0; overflow-wrap: anywhere; }
 .namecell > div, .namecell b { min-width: 0; overflow-wrap: anywhere; }
 .me-chip .who { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+
+/* Bin: deleted leads */
+.tab.bin { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.tab.bin svg { width: 15px; height: 15px; }
+#leadTable td.c-move > div { display: flex; align-items: center; gap: 2px; justify-content: flex-end; }
+.delBtn { display: inline-flex; align-items: center; }
+.delBtn svg { width: 16px; height: 16px; }
+#bulkDelete:disabled { display: none; }
+#binTable td.c-act { width: 1%; } #binTable td.c-act > div { display: flex; gap: 6px; white-space: nowrap; justify-content: flex-end; }
+@media (max-width: 760px) { .tab.bin { margin-left: 0; } }

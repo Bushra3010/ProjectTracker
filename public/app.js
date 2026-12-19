@@ -150,6 +150,10 @@ function guard(value) {
 // Every lead, retainer, expense… is one row in public.items: { id, kind, data, version }.
 // Saving only sends the rows that changed. "version" stops two people silently overwriting each other.
 const KINDS = ['records', 'retainers', 'marketing', 'expenses', 'todos', 'accounts', 'apps'];
+// The Bin: a deleted lead stays in the database as a normal 'records' row with a "deleted" stamp
+// ({ at, by, reason }). In memory it lives in db.bin instead of db.records, so no screen, total or
+// Excel sheet counts it — only the Bin tab shows it, where it can be restored or deleted forever.
+const homeOf = (kind, o) => (kind === 'records' && o.deleted ? db.bin : db[kind]);
 const cfg = window.TRACKER_CONFIG || {};
 const sb = window.supabase && cfg.SUPABASE_URL && !cfg.SUPABASE_URL.includes('YOUR-PROJECT') ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY) : null;
 let me = null; // signed-in user's email
@@ -188,7 +192,7 @@ async function flush() {
   let failed = 0;
   for (const obj of batch) {
     const kind = kindOf.get(obj);
-    if (!kind || !db[kind].includes(obj)) continue; // deleted meanwhile
+    if (!kind || !(db[kind].includes(obj) || db.bin.includes(obj))) continue; // deleted meanwhile
     const data = JSON.parse(JSON.stringify(obj));
     try {
       if (!versionOf.has(obj)) {
@@ -221,16 +225,16 @@ async function resolveConflict(obj, kind) {
 }
 async function reloadItem(obj, kind) {
   const { data: row } = await sb.from('items').select('*').eq('id', obj.id).maybeSingle();
-  const list = db[kind], i = list.indexOf(obj);
+  const list = db.bin.includes(obj) ? db.bin : db[kind], i = list.indexOf(obj);
   if (!row) { if (i >= 0) list.splice(i, 1); render(); return null; }
-  const fresh = track(kind, row.data, row.version);
-  if (i >= 0) list[i] = fresh; else list.push(fresh);
+  const fresh = track(kind, row.data, row.version), dest = homeOf(kind, fresh);
+  if (dest === list && i >= 0) list[i] = fresh; else { if (i >= 0) list.splice(i, 1); dest.push(fresh); }
   render();
   return fresh;
 }
 
 async function removeItem(kind, obj) {
-  db[kind] = db[kind].filter((x) => x !== obj); dirty.delete(obj);
+  db[kind] = db[kind].filter((x) => x !== obj); db.bin = db.bin.filter((x) => x !== obj); dirty.delete(obj);
   if (!versionOf.has(obj)) return;
   const { error } = await sb.from('items').delete().eq('id', obj.id);
   if (error) { toast('Delete failed: ' + error.message, true); await reloadItem(obj, kind); }
@@ -238,11 +242,11 @@ async function removeItem(kind, obj) {
 }
 
 async function loadAll() {
-  const fresh = Object.fromEntries(KINDS.map((k) => [k, []]));
+  const fresh = Object.fromEntries(KINDS.map((k) => [k, []])); fresh.bin = [];
   for (let from = 0; ; from += 1000) {
     const { data: rows, error } = await sb.from('items').select('id,kind,data,version').order('id').range(from, from + 999);
     if (error) throw error;
-    rows.forEach((row) => fresh[row.kind] && fresh[row.kind].push(track(row.kind, row.data, row.version)));
+    rows.forEach((row) => fresh[row.kind] && (row.kind === 'records' && row.data.deleted ? fresh.bin : fresh[row.kind]).push(track(row.kind, row.data, row.version)));
     if (rows.length < 1000) break;
   }
   db = fresh;
@@ -260,23 +264,26 @@ function applyRemote(payload) {
   const row = payload.new && payload.new.id ? payload.new : null;
   if (payload.eventType === 'DELETE') {
     const id = payload.old && payload.old.id;
-    KINDS.forEach((k) => (db[k] = db[k].filter((x) => x.id !== id))); keepOfflineCopy();
+    KINDS.concat('bin').forEach((k) => (db[k] = db[k].filter((x) => x.id !== id))); keepOfflineCopy();
     if (ui.openId === id) ui.openId = null;
     return renderSoon();
   }
   if (!row || !db[row.kind]) return;
-  const list = db[row.kind], i = list.findIndex((x) => x.id === row.id);
+  const dest = homeOf(row.kind, row.data);
+  const list = row.kind === 'records' && db.bin.some((x) => x.id === row.id) ? db.bin : db[row.kind], i = list.findIndex((x) => x.id === row.id);
   if (i >= 0) {
     const local = list[i];
     if ((versionOf.get(local) || 0) >= row.version || dirty.has(local)) return; // ours, or we have unsaved edits (conflict check handles it)
-    list[i] = track(row.kind, row.data, row.version);
-  } else list.push(track(row.kind, row.data, row.version));
+    const fresh = track(row.kind, row.data, row.version);
+    if (dest === list) list[i] = fresh; else { list.splice(i, 1); dest.push(fresh); if (dest === db.bin && ui.openId === row.id) { ui.openId = null; $('#drawer').hidden = true; } } // teammate binned or restored it
+  } else dest.push(track(row.kind, row.data, row.version));
   keepOfflineCopy();
   renderSoon();
 }
 
 function downloadBackup() {
-  const blob = new Blob([JSON.stringify({ exportedAt: nowIso(), exportedBy: me, ...db }, null, 2)], { type: 'application/json' });
+  const { bin, ...live } = db; // binned leads go back in with the records (they keep their "deleted" stamp), so a restore keeps the Bin
+  const blob = new Blob([JSON.stringify({ exportedAt: nowIso(), exportedBy: me, ...live, records: [...db.records, ...bin] }, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = `foundly-tracker-backup-${today()}.json`; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -720,6 +727,41 @@ function moveMonth(r, to, reason) {
   save(r);
 }
 
+// Deleting a lead moves it to the Bin; nothing is lost until "Delete forever".
+function binLeads(records, reason) {
+  records.forEach((r) => {
+    if (!db.records.includes(r)) return;
+    log(r, 'deleted', { note: reason || null });
+    r.deleted = { at: nowIso(), by: meName(), reason: reason || null };
+    r.updatedAt = nowIso();
+    db.records = db.records.filter((x) => x !== r); db.bin.push(r);
+    ui.selected.delete(r.id);
+    if (ui.openId === r.id) { ui.openId = null; $('#drawer').hidden = true; }
+    save(r);
+  });
+}
+function restoreLead(r) {
+  if (!db.bin.includes(r)) return;
+  delete r.deleted;
+  log(r, 'restored', { note: `Restored to ${monthLabel(r.month)}` });
+  r.updatedAt = nowIso();
+  db.bin = db.bin.filter((x) => x !== r); db.records.push(r);
+  save(r);
+}
+function deleteDialog(records) {
+  records = records.filter(Boolean); if (!records.length) return;
+  const one = records.length === 1, projects = records.filter(isProject).length;
+  openModal(`<h2>Delete ${one ? esc(records[0].name) : records.length + ' leads'}?</h2>
+    <p class="muted">${one ? 'It moves' : 'They move'} to the Bin (the last tab in Leads by month) with ${one ? 'its' : 'their'} notes and history. You can restore ${one ? 'it' : 'them'} from there any time.</p>
+    ${projects ? `<p class="muted"><b>${one ? 'This is a won project' : (projects === 1 ? '1 of these is a won project' : projects + ' of these are won projects')}</b> — ${one ? 'it' : projects === 1 ? 'it' : 'they'} will also leave Projects, the dashboard totals and Credentials until restored.</p>` : ''}
+    <div class="field" style="margin-top:10px"><label>Reason (optional)</label><input id="delWhy" placeholder="e.g. Duplicate, spam call, added by mistake" style="width:100%"></div>`, () => {
+    const why = $('#delWhy').value.trim();
+    if (!guard(why)) return false;
+    binLeads(records, why);
+    toast(`Moved ${one ? records[0].name : records.length + ' leads'} to the Bin`); return true;
+  }, 'Move to Bin');
+}
+
 // ---------- routing ----------
 function go(view) { ui.view = view; location.hash = view; render(); }
 window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (v && v !== ui.view) { ui.view = v; render(); } });
@@ -883,6 +925,7 @@ const bindStats = (root) => root.querySelectorAll('.stat[data-go]').forEach((c) 
 // ---------- leads ----------
 function renderLeads() {
   const months = monthsInData();
+  if (ui.month === 'bin') return renderBin(months);
   if (!ui.month || (ui.month !== 'all' && !months.includes(ui.month))) ui.month = months.includes(thisMonth()) ? thisMonth() : months[months.length - 1];
   const q = ui.search.toLowerCase();
   let list = db.records.filter((r) => ui.month === 'all' || r.month === ui.month);
@@ -905,11 +948,7 @@ function renderLeads() {
   $('#main').innerHTML = `
     <div class="row"><div><h1>Leads by month</h1><p class="sub">Each lead belongs to one month. Moving it keeps a record of where it was.</p></div>
       <span class="spacer"></span><button class="primary" id="addLead">+ Add lead</button></div>
-    <div class="tabs">
-      ${months.map((m) => `<span class="tab ${ui.month === m ? 'active' : ''}" data-m="${m}">${monthLabel(m)}<small>${db.records.filter((r) => r.month === m).length}</small></span>`).join('')}
-      <span class="tab ${ui.month === 'all' ? 'active' : ''}" data-m="all">All months</span>
-      <span class="tab add" data-m="+" title="Start a new month">+ Month</span>
-    </div>
+    ${monthTabs(months)}
     <div class="row" style="margin-bottom:12px">
       <div class="chips" id="stageChips">
         ${chip('all', 'All', allCount, allVal, 'gray')}${chip('open', 'Open', openCount, openVal, 'violet')}
@@ -922,6 +961,7 @@ function renderLeads() {
       <span class="spacer"></span>
       <span class="muted" id="selInfo"></span>
       <button id="bulkMove" disabled>Move selected…</button>
+      <button id="bulkDelete" class="danger" disabled>Delete selected…</button>
     </div>
     ${list.length ? leadTable(list, { select: true }) : '<div class="empty"><span class="big">🔍</span>No leads here. Use “+ Add lead”, or pick another month or stage.</div>'}
     ${movedOut.length ? `<h2 style="--h:var(--c-blue)">Moved out of ${monthLabel(ui.month)}</h2>
@@ -929,9 +969,31 @@ function renderLeads() {
       ${movedOut.map(({ r, h }) => `<tr class="click" data-id="${r.id}"><td>${esc(r.name)}</td><td>${monthLabel(h.to)}${r.month !== h.to ? ` <span class="cell-muted">(now ${monthLabel(r.month)})</span>` : ''}</td><td>${when(h.at)}</td><td>${esc(h.note || '')}</td></tr>`).join('')}
       </tbody></table>` : ''}`;
 
+  bindMonthTabs(months);
+  $('#stageChips').querySelectorAll('[data-s]').forEach((c) => c.addEventListener('click', () => { ui.stage = c.dataset.s; renderLeads(); }));
+  if ($('#reviewChip')) $('#reviewChip').onclick = () => { ui.reviewOnly = false; renderLeads(); };
+  $('#search').addEventListener('input', (e) => { ui.search = e.target.value; const pos = e.target.selectionStart; $('#main').classList.add('no-anim'); renderLeads(); const s = $('#search'); s.focus(); s.setSelectionRange(pos, pos); });
+  $('#addLead').addEventListener('click', () => addLead(ui.month === 'all' ? thisMonth() : ui.month));
+  $('#bulkMove').addEventListener('click', () => moveDialog([...ui.selected].map(byId)));
+  $('#bulkDelete').addEventListener('click', () => deleteDialog([...ui.selected].map(byId)));
+  $('#main').querySelectorAll('tr[data-id]').forEach((tr) => !tr.closest('#leadTable') && tr.addEventListener('click', () => openDrawer(tr.dataset.id)));
+  bindLeadTable();
+  updateSel();
+}
+
+const TRASH = SVG('<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/>');
+function monthTabs(months) {
+  return `<div class="tabs">
+      ${months.map((m) => `<span class="tab ${ui.month === m ? 'active' : ''}" data-m="${m}">${monthLabel(m)}<small>${db.records.filter((r) => r.month === m).length}</small></span>`).join('')}
+      <span class="tab ${ui.month === 'all' ? 'active' : ''}" data-m="all">All months</span>
+      <span class="tab add" data-m="+" title="Start a new month">+ Month</span>
+      <span class="tab bin ${ui.month === 'bin' ? 'active' : ''}" data-m="bin" title="Deleted leads — restore them or delete them forever">${TRASH}Bin<small>${db.bin.length}</small></span>
+    </div>`;
+}
+function bindMonthTabs(months) {
   $('#main').querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
     if (t.dataset.m === '+') {
-      const next = addMonths(months[months.length - 1], 1);
+      const next = addMonths(months[months.length - 1] || thisMonth(), 1);
       openModal(`<h2>Start a new month</h2><div class="field"><label>Month</label><input type="month" id="newM" value="${next}"></div>
         <p class="muted">Then use “Move selected…” to carry open leads into it, or add new leads.</p>`, () => {
         const v = $('#newM').value; if (!v) return false;
@@ -941,14 +1003,31 @@ function renderLeads() {
     }
     ui.month = t.dataset.m; ui.selected.clear(); $('#main').classList.add('no-anim'); renderLeads();
   }));
-  $('#stageChips').querySelectorAll('[data-s]').forEach((c) => c.addEventListener('click', () => { ui.stage = c.dataset.s; renderLeads(); }));
-  if ($('#reviewChip')) $('#reviewChip').onclick = () => { ui.reviewOnly = false; renderLeads(); };
-  $('#search').addEventListener('input', (e) => { ui.search = e.target.value; const pos = e.target.selectionStart; $('#main').classList.add('no-anim'); renderLeads(); const s = $('#search'); s.focus(); s.setSelectionRange(pos, pos); });
-  $('#addLead').addEventListener('click', () => addLead(ui.month === 'all' ? thisMonth() : ui.month));
-  $('#bulkMove').addEventListener('click', () => moveDialog([...ui.selected].map(byId)));
-  $('#main').querySelectorAll('tr[data-id]').forEach((tr) => !tr.closest('#leadTable') && tr.addEventListener('click', () => openDrawer(tr.dataset.id)));
-  bindLeadTable();
-  updateSel();
+}
+
+// The Bin: every deleted lead, newest first, with who deleted it, when and why.
+function renderBin(months) {
+  const list = [...db.bin].sort((a, b) => (b.deleted.at || '').localeCompare(a.deleted.at || ''));
+  $('#main').innerHTML = `
+    <div class="row"><div><h1>Leads by month</h1><p class="sub">Deleted leads wait here with their notes and history. Restore one to put it back in its month.</p></div></div>
+    ${monthTabs(months)}
+    ${list.length ? `<div class="hscroll"><table id="binTable"><thead><tr><th>Name</th><th>Contact</th><th>Was in</th><th>Stage</th><th class="num">Deal</th><th>Deleted</th><th>Reason</th><th></th></tr></thead><tbody>
+      ${list.map((r) => `<tr data-id="${r.id}">
+        <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}</div></div></td>
+        <td data-label="Contact">${esc(r.phone || '')}${r.email ? `<div class="cell-muted">${esc(r.email)}</div>` : ''}</td>
+        <td data-label="Was in">${monthLabel(r.month)}</td>
+        <td data-label="Stage"><span class="pill ${pillClass(r.stage)}">${esc(r.stage)}</span></td>
+        <td class="num" data-label="Deal">${money(r.dealAmount)}</td>
+        <td data-label="Deleted">${when(r.deleted.at)}${r.deleted.by ? `<div class="cell-muted">by ${esc(r.deleted.by)}</div>` : ''}</td>
+        <td data-label="Reason"><span class="cell-muted">${esc(r.deleted.reason || '')}</span></td>
+        <td class="c-act"><div><button class="restoreBtn">Restore</button><button class="ghost danger foreverBtn">Delete forever</button></div></td></tr>`).join('')}
+      </tbody></table></div>` : '<div class="empty"><span class="big">🗑️</span>The Bin is empty. Leads you delete will show up here.</div>'}`;
+  bindMonthTabs(months);
+  $('#main').querySelectorAll('#binTable tbody tr').forEach((tr) => {
+    const r = db.bin.find((x) => x.id === tr.dataset.id);
+    tr.querySelector('.restoreBtn').onclick = () => { restoreLead(r); toast(`${r.name} is back in ${monthLabel(r.month)}`); render(); };
+    tr.querySelector('.foreverBtn').onclick = () => { if (confirm(`Delete ${r.name} forever, with all its notes and history? This can't be undone.`)) { removeItem('records', r); render(); } };
+  });
 }
 
 function leadTable(list, { select = false, compact = false } = {}) {
@@ -967,7 +1046,7 @@ function leadTable(list, { select = false, compact = false } = {}) {
         <td class="num c-deal" data-label="Deal">${money(r.dealAmount)}</td>
         <td class="c-next ${r.nextStep || (!compact && r.followUp) ? '' : 'blank'}">${esc(r.nextStep || '')}${!compact && r.followUp ? `<div class="cell-muted ${r.followUp <= today() ? 'flag' : ''}">Follow up ${when(r.followUp)}</div>` : ''}</td>
         <td class="c-note ${compact || last ? '' : 'blank'}">${compact ? `<span class="flag">${when(r.followUp)}</span>` : `<span class="cell-muted">${esc(last ? last.text : '')}</span>`}</td>
-        <td class="c-move" data-stop><button class="ghost moveBtn" title="Move to another month">Move</button></td></tr>`;
+        <td class="c-move" data-stop><div><button class="ghost moveBtn" title="Move to another month">Move</button><button class="ghost danger delBtn" title="Delete (moves to the Bin)" aria-label="Delete ${esc(r.name)}">${TRASH}</button></div></td></tr>`;
     }).join('')}</tbody></table></div>`;
 }
 
@@ -978,6 +1057,7 @@ function bindLeadTable() {
     tr.addEventListener('click', (e) => { if (!e.target.closest('[data-stop]')) openDrawer(r.id); });
     tr.querySelector('.stageSel').addEventListener('change', (e) => { setField(r, 'stage', e.target.value); if (e.target.value === 'Won') celebrate(r.name); render(); });
     tr.querySelector('.moveBtn').addEventListener('click', () => moveDialog([r]));
+    tr.querySelector('.delBtn').addEventListener('click', () => deleteDialog([r]));
     const cb = tr.querySelector('.sel');
     if (cb) cb.addEventListener('change', () => { cb.checked ? ui.selected.add(r.id) : ui.selected.delete(r.id); updateSel(); });
   });
@@ -986,7 +1066,7 @@ function bindLeadTable() {
 }
 function updateSel() {
   const n = ui.selected.size, b = $('#bulkMove'); if (!b) return;
-  b.disabled = !n; $('#selInfo').textContent = n ? `${n} selected` : '';
+  b.disabled = !n; if ($('#bulkDelete')) $('#bulkDelete').disabled = !n; $('#selInfo').textContent = n ? `${n} selected` : '';
 }
 
 function addLead(month) {
@@ -1100,6 +1180,8 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (!$('
 const HIST = {
   imported: (h) => h.note,
   created: (h) => h.note || 'Lead created',
+  deleted: (h) => `<b>Deleted</b> — moved to the Bin${h.note ? ' — ' + esc(h.note) : ''}`,
+  restored: (h) => `<b>Restored from the Bin</b>`,
   month_moved: (h) => `Moved <b>${monthLabel(h.from)} → ${monthLabel(h.to)}</b>${h.note ? ' — ' + esc(h.note) : ''}`,
   stage: (h) => `Stage: ${esc(h.from || '—')} → <b>${esc(h.to)}</b>`,
   won: (h) => `<b>${esc(h.note)}</b>`,
@@ -1157,7 +1239,7 @@ function renderDrawer() {
 
     <h3>History</h3>
     <ul class="timeline">${[...(r.history || [])].reverse().map((h) => `<li class="${h.type}"><div>${(HIST[h.type] || ((x) => esc(x.note || x.type)))(h)}</div><div class="when">${when(h.at)}${h.by ? ' · ' + esc(h.by) : ''}</div></li>`).join('')}</ul>
-    <details><summary>More</summary><button class="danger" id="dDelete">Delete this record</button></details>`;
+    <details><summary>More</summary><button class="danger" id="dDelete">Delete this record (moves to the Bin)</button></details>`;
   d.hidden = false;
 
   $('#dClose').onclick = closeDrawer;
@@ -1207,7 +1289,7 @@ function renderDrawer() {
     save(r); render();
   };
   bindCredTable(d, r.credentials, r);
-  $('#dDelete').onclick = () => { if (confirm(`Delete ${r.name} and its whole history? This can't be undone — consider “Download backup” first.`)) { removeItem('records', r); closeDrawer(); } };
+  $('#dDelete').onclick = () => deleteDialog([r]);
 }
 
 // ---------- credentials ----------
