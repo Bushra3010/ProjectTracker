@@ -1038,7 +1038,7 @@ function leadTable(list, { select = false, compact = false } = {}) {
       const last = (r.notes || [])[r.notes.length - 1];
       return `<tr class="click" data-id="${r.id}">
         ${select ? `<td class="c-sel" data-stop><input type="checkbox" class="sel" ${ui.selected.has(r.id) ? 'checked' : ''}></td>` : ''}
-        <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}
+        <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${rateBadge(r)}${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}
           ${moves.length ? `<span class="moved" title="${esc(moves.map((m) => monthLabel(m.from) + ' → ' + monthLabel(m.to)).join(', '))}">moved from ${monthLabel(moves[moves.length - 1].from)}</span>` : ''}
           ${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}${compact ? `<div class="cell-muted">${monthLabel(r.month)}</div>` : ''}</div></div></td>
         <td class="c-contact">${r.phone ? `<a class="tel" href="tel:${esc(String(r.phone).replace(/[^\d+]/g, ''))}" data-stop>${esc(r.phone)}</a>` : ''}${r.email ? `<div class="cell-muted">${esc(r.email)}</div>` : ''}</td>
@@ -1149,7 +1149,7 @@ function projectTable(list) {
   return `<div class="hscroll"><table id="projTable"><thead><tr>${PROJ_COLS.map((c) => `<th class="sortable ${c.num ? 'num' : ''} ${c.key === col.key ? 'sorted' : ''}" data-sort="${c.key}">${c.label}<span class="arrow">${c.key === col.key ? (sort.dir > 0 ? '▲' : '▼') : '↕'}</span></th>`).join('')}</tr></thead><tbody>
     ${rows.map((r) => { const d = +r.dealAmount || 0, pd = paid(r), pr = r.progress || 'Yet to begin', pc = d ? Math.min(100, (pd / d) * 100) : 0;
       return `<tr class="click" data-id="${r.id}">
-        <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}</div></div></td>
+        <td class="c-name"><div class="namecell">${avatar(r.name)}<div><b>${esc(r.name)}</b>${rateBadge(r)}${r.needsReview ? ' <span class="flag" title="' + esc(r.needsReview) + '">⚠</span>' : ''}${r.requirement ? `<div class="cell-muted">${esc(r.requirement)}</div>` : ''}</div></div></td>
         <td class="c-month" style="white-space:nowrap">${monthLabel(r.month)}</td>
         <td class="c-stage" data-stop><select class="stageSel progSel tone-${PROG_TONE[pr]}">${PROGRESS.map((p) => `<option ${p === pr ? 'selected' : ''}>${p}</option>`).join('')}</select></td>
         <td class="num c-deal" data-label="Deal"><b>${money(d)}</b></td><td class="num money-pos c-paid" data-label="Paid">${money(pd)}</td>
@@ -1180,6 +1180,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (!$('
 const HIST = {
   imported: (h) => h.note,
   created: (h) => h.note || 'Lead created',
+  call_analysed: (h) => `📞 Call analysed: <b>${esc(h.note || '')}</b>`,
   whatsapp_sent: (h) => `💬 WhatsApp sent: <b>${esc(h.note || '')}</b>`,
   whatsapp_failed: (h) => `<span class="flag">⚠ ${esc(h.note || 'WhatsApp not sent')}</span>`,
   deleted: (h) => `<b>Deleted</b> — moved to the Bin${h.note ? ' — ' + esc(h.note) : ''}`,
@@ -1192,6 +1193,49 @@ const HIST = {
   payment_removed: (h) => `Payment removed: ${money(h.amount)}`,
   edit: (h) => `${esc(h.field)}: ${esc(h.field === 'Deal amount' ? money(h.from) : h.from || '—')} → <b>${esc(h.field === 'Deal amount' ? money(h.to) : h.to || '—')}</b>`,
 };
+
+// ---------- call analysis (Claude, through /api/analyze-call) ----------
+const RATE = { Hot: { icon: '🔥', tone: 'red' }, Warm: { icon: '☀️', tone: 'orange' }, Cold: { icon: '❄️', tone: 'blue' } };
+const SERVICE_LABEL = { erp: 'ERP / CRM software', app: 'Mobile app', website: 'Website', marketing: 'Digital marketing', general: 'General enquiry' };
+const rateBadge = (r) => (r.rating && RATE[r.rating.level] ? ` <span class="rate tone-${RATE[r.rating.level].tone}" title="${esc(r.rating.reason || '')}">${RATE[r.rating.level].icon} ${r.rating.level}</span>` : '');
+async function analyseCall(r, transcript, callDate) {
+  const { data } = await sb.auth.getSession();
+  const token = data && data.session && data.session.access_token;
+  let res;
+  try {
+    res = await fetch('/api/analyze-call', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify({ transcript, callDate, lead: { name: r.name, requirement: r.requirement, source: r.source, stage: r.stage } }) });
+  } catch (e) { throw new Error('Could not reach the call analysis. Check your internet and try again.'); }
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok || !j.analysis) throw new Error(j.error || (res.status === 404 ? 'Call analysis is not on this site yet.' : `Call analysis failed (${res.status}).`));
+  return j.analysis;
+}
+// Saves the call on the lead and fills in what the call settled. The stage is only suggested.
+function applyCall(r, transcript, date, a) {
+  (r.calls = r.calls || []).push({ id: uid(), at: nowIso(), date, by: meName(), transcript, ...a });
+  r.rating = { level: a.rating, reason: a.ratingReason, at: nowIso() };
+  log(r, 'call_analysed', { note: `${a.rating} — ${a.ratingReason}` });
+  if (!r.requirement && a.requirement) setField(r, 'requirement', a.requirement);
+  if (a.nextStep) setField(r, 'nextStep', a.nextStep);
+  if (a.followUpDate) setField(r, 'followUp', a.followUpDate);
+  if (!r.dealAmount && a.budgetAmount) setField(r, 'dealAmount', Math.round(a.budgetAmount));
+  r.updatedAt = nowIso(); save(r);
+}
+function callCard(r, c, latest) {
+  const rt = RATE[c.rating] || RATE.Warm;
+  const facts = [SERVICE_LABEL[c.service] || c.service, c.budget && `Budget: ${c.budget}`, c.timeline && `When: ${c.timeline}`].filter(Boolean);
+  const sug = latest && c.suggestedStage && c.suggestedStage !== r.stage && STAGES.includes(c.suggestedStage);
+  return `<div class="call tone-${rt.tone}">
+    <div class="when"><span class="rate tone-${rt.tone}">${rt.icon} ${esc(c.rating)}</span> <span>${when(c.date)}${c.by ? ' · ' + esc(c.by) : ''}</span></div>
+    <div class="call-why">${esc(c.ratingReason || '')}</div>
+    <div class="call-sum">${esc(c.summary || '')}</div>
+    ${facts.length ? `<div class="cell-muted">${facts.map(esc).join(' · ')}</div>` : ''}
+    ${(c.concerns || []).length ? `<div class="cell-muted">Concerns: ${c.concerns.map(esc).join('; ')}</div>` : ''}
+    ${c.nextStep ? `<div><b>Next:</b> ${esc(c.nextStep)}${c.followUpDate ? ` <span class="cell-muted">(follow up ${when(c.followUpDate)})</span>` : ''}</div>` : ''}
+    ${sug ? `<button class="ghost" data-sugstage="${esc(c.suggestedStage)}">Move stage to ${esc(c.suggestedStage)}</button>` : ''}
+    <details><summary>Transcript</summary><div class="call-tx">${esc(c.transcript || '')}</div></details>
+  </div>`;
+}
 
 function renderDrawer() {
   const r = byId(ui.openId); const d = $('#drawer');
@@ -1229,6 +1273,13 @@ function renderDrawer() {
     ${deal ? `<div class="bar" style="margin:0 0 12px"><i style="width:${Math.min(100, (pd / deal) * 100)}%"></i></div>` : ''}
     ${(r.payments || []).length ? `<table><tbody>${r.payments.map((p) => `<tr><td>${p.date ? when(p.date) : '<span class="muted">date not recorded</span>'}</td><td class="num">${money(p.amount)}</td><td class="cell-muted">${esc(p.note || '')}</td><td style="width:30px"><button class="ghost danger" data-delpay="${p.id}">✕</button></td></tr>`).join('')}</tbody></table>` : ''}
     <div class="row" style="margin-top:8px"><input type="date" id="pDate" value="${today()}"><input type="number" id="pAmt" placeholder="Amount ₹" style="width:120px"><input id="pNote" placeholder="Note (e.g. advance, UPI)" style="flex:1"><button id="pAdd">Add payment</button></div>
+
+    <h3>Calls</h3>
+    <div class="callbox">
+      <textarea id="cTranscript" rows="3" placeholder="Paste a call transcript here — Hindi, English or mixed. Claude will summarise it and rate the lead."></textarea>
+      <div class="row"><label class="muted" for="cDate">Call date</label><input type="date" id="cDate" value="${today()}"><span class="spacer"></span><button class="primary" id="cAnalyse">Analyse call</button></div>
+    </div>
+    ${[...(r.calls || [])].reverse().map((c, i) => callCard(r, c, i === 0)).join('')}
 
     <h3>Notes</h3>
     <div class="row"><textarea id="nText" placeholder="Call summary, decision, update…" rows="2" style="flex:1"></textarea><button id="nAdd">Add</button></div>
@@ -1279,6 +1330,23 @@ function renderDrawer() {
     if (!confirm(`Remove payment of ${money(p.amount)}?`)) return;
     r.payments = r.payments.filter((x) => x !== p); log(r, 'payment_removed', { amount: p.amount }); save(r); render();
   }));
+  $('#cAnalyse').onclick = async () => {
+    const t = $('#cTranscript').value.trim(), date = $('#cDate').value || today();
+    if (t.length < 30) return toast('Paste the call transcript first', true);
+    if (!guard(t)) return;
+    const b = $('#cAnalyse'); b.disabled = true; b.textContent = 'Reading the call…';
+    try {
+      const a = await analyseCall(r, t, date);
+      if (!byId(r.id)) return; // deleted meanwhile
+      applyCall(r, t, date, a);
+      toast(`${RATE[a.rating].icon} ${r.name}: ${a.rating} lead`);
+      render();
+    } catch (e) {
+      toast(e.message, true);
+      if (ui.openId === r.id && $('#cAnalyse')) { $('#cAnalyse').disabled = false; $('#cAnalyse').textContent = 'Analyse call'; }
+    }
+  };
+  d.querySelectorAll('[data-sugstage]').forEach((b) => (b.onclick = () => { setField(r, 'stage', b.dataset.sugstage); if (b.dataset.sugstage === 'Won') celebrate(r.name); render(); }));
   $('#nAdd').onclick = () => {
     const t = $('#nText').value.trim(); if (!t || !guard(t)) return;
     r.notes.push({ id: uid(), at: nowIso(), text: t, by: meName() }); r.updatedAt = nowIso(); save(r); render();

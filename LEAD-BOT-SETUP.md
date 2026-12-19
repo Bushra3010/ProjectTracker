@@ -114,3 +114,37 @@ Switch the app to **Live** mode. In development mode Meta only sends test data.
 - Add a line to your lead form such as "We'll contact you on WhatsApp and phone about your enquiry", so clients expect
   the message.
 - WhatsApp can limit or block numbers that many people report as spam. Keep templates useful and personal.
+
+---
+
+# Call analysis — paste a transcript, get a rating
+
+In any lead's side panel there is a **Calls** section. Paste the transcript of a call (Hindi, English or mixed) and press
+**Analyse call**. Claude reads it and:
+
+- adds a call card with a summary, the service, budget, timeline, concerns and a **🔥 Hot / ☀️ Warm / ❄️ Cold** rating
+  with the reason
+- fills in **Next step** and **Follow-up date**, and **Deal amount** and **What they need** if they were empty
+- shows the rating next to the lead's name in the table
+- suggests a new stage with a button. It never changes the stage by itself.
+
+The code is `functions/api/analyze-call.js`. Only people signed in to the tracker and on the team list can use it. The
+transcript is saved on the lead, and is sent to Claude only when you press the button.
+
+## Setup (one setting)
+
+1. Sign in to the **Claude Console** (platform.claude.com). It is a separate account from claude.ai. Add credits under
+   **Billing**, then create a key under **API keys**.
+2. In **Cloudflare → Workers & Pages → foundly-tracker → Settings → Variables and secrets**, add `ANTHROPIC_API_KEY`
+   as a **Secret** with that key.
+3. **Deployments → latest → Retry deployment.**
+
+Each analysis costs a few rupees, depending on how long the call was.
+
+## Getting a transcript
+
+- **iPhone:** record the call from the call screen (the other person hears that it's being recorded). The recording and,
+  where your language is supported, a transcript are saved in the **Notes** app. Copy the transcript from there.
+- **Android:** use the record button in the Google Phone app where it's available. Then get a transcript from any
+  transcription app, and paste it.
+- Phase 3 (calls placed from the tracker) will record and transcribe calls automatically, so this step goes away.

@@ -13,6 +13,7 @@ const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   let file;
+  if (MOCK && url.pathname === '/api/analyze-call' && req.method === 'POST') return mockAnalyzeCall(req, res);
   if (MOCK && url.pathname.startsWith('/vendor/supabase')) file = path.join(__dirname, 'dev', 'mock-supabase.js');
   else if (MOCK && url.pathname === '/config.js') {
     res.writeHead(200, { 'Content-Type': 'text/javascript' });
@@ -24,3 +25,18 @@ http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': (TYPES[path.extname(file)] || 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(fs.readFileSync(file));
 }).listen(PORT, '127.0.0.1', () => console.log(`Foundly Tracker preview: http://127.0.0.1:${PORT}${MOCK ? '  (MOCK database)' : ''}`));
+
+// MOCK only: a canned call analysis so the Calls section can be tried without a Claude API key.
+function mockAnalyzeCall(req, res) {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => setTimeout(() => {
+    const t = (JSON.parse(body || '{}').transcript || '').toLowerCase();
+    const cold = /not interested|no budget|wrong number/.test(t);
+    const out = cold
+      ? { summary: 'Called back about the enquiry.\nThey are not looking for anything now.', service: 'general', requirement: 'No current need', budget: null, budgetAmount: null, timeline: null, rating: 'Cold', ratingReason: 'They said they are not interested right now.', nextStep: 'Check back in 3 months', followUpDate: null, suggestedStage: 'Lost', concerns: [] }
+      : { summary: 'Retail shop owner with 2 shops.\nWants billing and inventory software with GST reports.\nAgreed to a demo on Tuesday.', service: 'erp', requirement: 'Billing and inventory software for 2 shops', budget: 'around 1.5 lakh', budgetAmount: 150000, timeline: 'before March', rating: 'Hot', ratingReason: 'Clear need, budget stated and a demo agreed.', nextStep: 'Give the demo on Tuesday', followUpDate: '2026-12-22', suggestedStage: 'Meeting', concerns: ['Worried about GST reports'] };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ analysis: out, model: 'mock' }));
+  }, 700));
+}

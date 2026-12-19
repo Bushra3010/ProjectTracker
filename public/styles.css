@@ -591,3 +591,14 @@ body { overflow-wrap: break-word; }
 #bulkDelete:disabled { display: none; }
 #binTable td.c-act { width: 1%; } #binTable td.c-act > div { display: flex; gap: 6px; white-space: nowrap; justify-content: flex-end; }
 @media (max-width: 760px) { .tab.bin { margin-left: 0; } }
+
+/* Calls: transcript analysis */
+.rate { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; font-weight: 650; padding: 1px 8px; border-radius: 999px; margin-left: 6px; background: var(--t); color: var(--c); white-space: nowrap; vertical-align: 1px; }
+.callbox { display: grid; gap: 8px; }
+.callbox textarea { width: 100%; }
+.call { border: 1px solid var(--line-2); border-left: 3px solid var(--c); border-radius: 10px; padding: 10px 12px; margin-top: 10px; display: grid; gap: 6px; font-size: 13.5px; }
+.call .when { display: flex; align-items: center; gap: 6px; } .call .when .rate { margin-left: 0; }
+.call-why { font-weight: 600; }
+.call-sum { white-space: pre-line; }
+.call-tx { white-space: pre-wrap; max-height: 260px; overflow: auto; font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.call button.ghost { justify-self: start; border: 1px solid var(--line-2); }
