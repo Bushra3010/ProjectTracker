@@ -1180,6 +1180,8 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (!$('
 const HIST = {
   imported: (h) => h.note,
   created: (h) => h.note || 'Lead created',
+  whatsapp_sent: (h) => `💬 WhatsApp sent: <b>${esc(h.note || '')}</b>`,
+  whatsapp_failed: (h) => `<span class="flag">⚠ ${esc(h.note || 'WhatsApp not sent')}</span>`,
   deleted: (h) => `<b>Deleted</b> — moved to the Bin${h.note ? ' — ' + esc(h.note) : ''}`,
   restored: (h) => `<b>Restored from the Bin</b>`,
   month_moved: (h) => `Moved <b>${monthLabel(h.from)} → ${monthLabel(h.to)}</b>${h.note ? ' — ' + esc(h.note) : ''}`,

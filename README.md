@@ -10,7 +10,9 @@ The tracker is a website hosted on **Cloudflare Pages**. Its data and logins are
 
 | Folder / file | What it is |
 |---|---|
-| `public/` | The website itself. This is the only folder that goes to Cloudflare. |
+| `public/` | The website itself. Cloudflare redeploys it on every push to `main`. |
+| `functions/api/meta-webhook.js` | Lead bot: Meta form and WhatsApp leads go into the tracker and get an instant WhatsApp. Runs on Cloudflare. Setup: `LEAD-BOT-SETUP.md`. |
+| `lib/leadbot-config.js` | Lead bot settings: which keywords mean which service, and which WhatsApp template each service gets. |
 | `public/config.js` | Your Supabase address and public key. |
 | `supabase/schema.sql` | Sets up the database tables and access rules. Run it once in Supabase. |
 | `data/data.json` | Your spreadsheet data without passwords. Import it once, then keep it as an archive. |
